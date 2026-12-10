@@ -25,6 +25,26 @@ function isAllowedHost(hostname) {
   );
 }
 
+/**
+ * Constant-time secret comparison over SHA-512 digests so neither length nor
+ * prefix timing leaks PROXY_SECRET.
+ */
+async function timingSafeMatch(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string') return false;
+  const enc = new TextEncoder();
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest('SHA-512', enc.encode(provided)),
+    crypto.subtle.digest('SHA-512', enc.encode(expected))
+  ]);
+  const bytesA = new Uint8Array(hashA);
+  const bytesB = new Uint8Array(hashB);
+  let diff = 0;
+  for (let i = 0; i < bytesA.length; i++) {
+    diff |= bytesA[i] ^ bytesB[i];
+  }
+  return diff === 0;
+}
+
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
@@ -46,7 +66,7 @@ export default {
     // 2. Optional Secret Protection (if configured in Cloudflare Environment Variables)
     if (env && env.PROXY_SECRET) {
       const clientSecret = request.headers.get('x-proxy-secret');
-      if (clientSecret !== env.PROXY_SECRET) {
+      if (!(await timingSafeMatch(clientSecret, env.PROXY_SECRET))) {
         return new Response(JSON.stringify({ error: 'Unauthorized: Invalid X-Proxy-Secret' }), {
           status: 401,
           headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
@@ -92,10 +112,12 @@ export default {
       });
     }
 
-    // 4. Security Whitelist: Only permit Steam domains
-    if (!isAllowedHost(targetUrl.hostname)) {
+    // 4. Security Whitelist: Only permit HTTPS Steam domains
+    if (targetUrl.protocol !== 'https:' || !isAllowedHost(targetUrl.hostname)) {
       return new Response(
-        JSON.stringify({ error: `Forbidden host "${targetUrl.hostname}". Only Steam domains are allowed.` }),
+        JSON.stringify({
+          error: `Forbidden target "${targetUrl.protocol}//${targetUrl.hostname}". Only HTTPS Steam domains are allowed.`
+        }),
         {
           status: 403,
           headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
@@ -118,7 +140,7 @@ export default {
       if (val) forwardHeaders.set(h, val);
     }
 
-    // Ensure Origin and Referer sent to Steam are valid Steam origins,
+    // Ensure Origin and Referer sent to Steam are normalized HTTPS Steam origins,
     // so Steam's CSRF checks on auth/settoken endpoints do not reject requests with EResult 8 (InvalidParam).
     const customOrigin = request.headers.get('x-steam-origin');
     const clientOrigin = customOrigin || request.headers.get('origin');
@@ -126,8 +148,8 @@ export default {
     if (clientOrigin) {
       try {
         const parsedOrigin = new URL(clientOrigin);
-        if (isAllowedHost(parsedOrigin.hostname)) {
-          steamOrigin = clientOrigin;
+        if (parsedOrigin.protocol === 'https:' && isAllowedHost(parsedOrigin.hostname)) {
+          steamOrigin = parsedOrigin.origin;
         }
       } catch {
         steamOrigin = targetUrl.origin;
@@ -192,8 +214,12 @@ export default {
             break;
           }
 
-          // Never follow a redirect off the Steam whitelist.
-          if (!isAllowedHost(nextUrl.hostname)) break;
+          // Never follow a redirect off HTTPS or off the Steam whitelist.
+          if (nextUrl.protocol !== 'https:' || !isAllowedHost(nextUrl.hostname)) break;
+
+          // Keep Origin and Referer aligned with the redirected Steam origin.
+          forwardHeaders.set('origin', nextUrl.origin);
+          forwardHeaders.set('referer', `${nextUrl.origin}/`);
 
           // 301/302/303 turn a POST into a GET without a body.
           if (response.status === 301 || response.status === 302 || response.status === 303) {

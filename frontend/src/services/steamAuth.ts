@@ -32,6 +32,28 @@ function isSteamCommunityUrl(value: string): boolean {
   }
 }
 
+/**
+ * Validates that a transfer_info URL points strictly to an HTTPS Valve/Steam
+ * origin before posting authentication parameters to it.
+ */
+export function isAllowedSteamTransferUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'https:') return false;
+    const hostname = parsed.hostname.toLowerCase();
+    return (
+      hostname === 'steamcommunity.com' ||
+      hostname.endsWith('.steamcommunity.com') ||
+      hostname === 'steampowered.com' ||
+      hostname.endsWith('.steampowered.com') ||
+      hostname === 'steam.tv' ||
+      hostname.endsWith('.steam.tv')
+    );
+  } catch {
+    return false;
+  }
+}
+
 function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
   let res = 1n;
   base = base % mod;
@@ -261,6 +283,11 @@ export class SteamAuthService {
     // Execute every transfer, retrying transient failures like steam-session does.
     for (const transfer of data.transfer_info) {
       if (!transfer?.url || !transfer?.params) continue;
+
+      if (!isAllowedSteamTransferUrl(String(transfer.url))) {
+        transferResults.push(`${transfer.url}: Engellendi (geçersiz Steam URL)`);
+        continue;
+      }
 
       const isCommunity = isSteamCommunityUrl(String(transfer.url));
       const targetOrigin = new URL(transfer.url).origin;

@@ -22,6 +22,7 @@ import type { StoredAccount, AccountSummary, FolderItem, TagItem } from '../serv
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { Input } from '../components/ui/Input';
+import { SecretInput } from '../components/ui/SecretInput';
 import { useDialogs } from '../components/ui/ConfirmDialog';
 
 export function AccountsPage() {
@@ -49,7 +50,9 @@ export function AccountsPage() {
   // Import Modal state
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [importTab, setImportTab] = useState<'upload' | 'paste' | 'manual'>('upload');
-  const [importJsonText, setImportJsonText] = useState('');
+  // Raw .maFile JSON and manual secrets stay uncontrolled (refs only) so they
+  // never enter React state or DOM value attributes.
+  const importJsonRef = useRef<HTMLTextAreaElement>(null);
   const [importAlias, setImportAlias] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [importBusy, setImportBusy] = useState(false);
@@ -57,10 +60,23 @@ export function AccountsPage() {
   // Manual Account Setup state
   const [manualAccountName, setManualAccountName] = useState('');
   const [manualAlias, setManualAlias] = useState('');
-  const [manualSharedSecret, setManualSharedSecret] = useState('');
-  const [manualIdentitySecret, setManualIdentitySecret] = useState('');
+  const manualSharedSecretRef = useRef<HTMLInputElement>(null);
+  const manualIdentitySecretRef = useRef<HTMLInputElement>(null);
   const [manualSteamId, setManualSteamId] = useState('');
-  const [manualRevocation, setManualRevocation] = useState('');
+  const manualRevocationRef = useRef<HTMLInputElement>(null);
+
+  const closeImportModal = () => {
+    setIsImportModalOpen(false);
+    setImportError(null);
+    setImportAlias('');
+    setManualAlias('');
+    setManualAccountName('');
+    setManualSteamId('');
+    if (importJsonRef.current) importJsonRef.current.value = '';
+    if (manualSharedSecretRef.current) manualSharedSecretRef.current.value = '';
+    if (manualIdentitySecretRef.current) manualIdentitySecretRef.current.value = '';
+    if (manualRevocationRef.current) manualRevocationRef.current.value = '';
+  };
 
   // Drag & drop highlight state
   const [isDragging, setIsDragging] = useState(false);
@@ -173,9 +189,7 @@ export function AccountsPage() {
       }
 
       await loadData();
-      setIsImportModalOpen(false);
-      setImportJsonText('');
-      setImportAlias('');
+      closeImportModal();
     } catch (err: any) {
       setImportError(err?.message || t('accounts.importFailed'));
     } finally {
@@ -185,11 +199,15 @@ export function AccountsPage() {
 
   // Handle Manual Setup submit
   const handleManualSubmit = async () => {
-    if (!manualSharedSecret.trim()) {
+    const sharedSecret = manualSharedSecretRef.current?.value.trim() ?? '';
+    const identitySecret = manualIdentitySecretRef.current?.value.trim() ?? '';
+    const revocation = manualRevocationRef.current?.value.trim() ?? '';
+
+    if (!sharedSecret) {
       setImportError(t('accounts.requiredSharedSecret'));
       return;
     }
-    if (!manualIdentitySecret.trim()) {
+    if (!identitySecret) {
       setImportError(t('accounts.requiredIdentitySecret'));
       return;
     }
@@ -203,24 +221,16 @@ export function AccountsPage() {
         alias: manualAlias.trim() || manualAccountName.trim() || 'SteamAccount',
         accountName: manualAccountName.trim() || 'SteamAccount',
         steamid: manualSteamId.trim(),
-        sharedSecret: manualSharedSecret.trim(),
-        identitySecret: manualIdentitySecret.trim(),
-        revocationCode: manualRevocation.trim() || undefined,
+        sharedSecret,
+        identitySecret,
+        revocationCode: revocation || undefined,
         createdAt: now,
         updatedAt: now
       };
 
       await accountApi.save(newAcc);
       await loadData();
-      setIsImportModalOpen(false);
-
-      // Reset fields
-      setManualAlias('');
-      setManualAccountName('');
-      setManualSharedSecret('');
-      setManualIdentitySecret('');
-      setManualSteamId('');
-      setManualRevocation('');
+      closeImportModal();
     } catch (err: any) {
       setImportError(err?.message || t('accounts.saveFailed'));
     } finally {
@@ -560,7 +570,7 @@ export function AccountsPage() {
               </h3>
               <button
                 className="rounded-lg p-1 text-base-400 hover:text-base-600 dark:hover:text-white"
-                onClick={() => setIsImportModalOpen(false)}
+                onClick={closeImportModal}
               >
                 <X size={18} />
               </button>
@@ -668,25 +678,27 @@ export function AccountsPage() {
                     {t('accounts.rawJson')}
                   </label>
                   <textarea
+                    ref={importJsonRef}
                     rows={6}
                     className="input-base w-full font-mono text-xs p-2.5 resize-none"
                     placeholder='{"shared_secret": "...", "identity_secret": "...", "account_name": "..."}'
-                    value={importJsonText}
-                    onChange={(e) => setImportJsonText(e.target.value)}
+                    autoComplete="off"
+                    spellCheck={false}
                   />
                 </div>
                 <Button
                   variant="primary"
                   className="w-full"
-                  disabled={importBusy || !importJsonText.trim()}
+                  disabled={importBusy}
                   onClick={async () => {
+                    const rawJson = importJsonRef.current?.value.trim() ?? '';
+                    if (!rawJson) return;
                     setImportBusy(true);
                     setImportError(null);
                     try {
-                      await processMaFileContent(importJsonText, importAlias);
+                      await processMaFileContent(rawJson, importAlias);
                       await loadData();
-                      setIsImportModalOpen(false);
-                      setImportJsonText('');
+                      closeImportModal();
                     } catch (err: any) {
                       setImportError(err?.message || t('accounts.invalidMaFile'));
                     } finally {
@@ -726,20 +738,20 @@ export function AccountsPage() {
                   <label className="text-xs font-medium text-base-500 mb-1 block">
                     {t('accounts.manualSharedSecret')}
                   </label>
-                  <Input
+                  <SecretInput
+                    ref={manualSharedSecretRef}
                     placeholder={t('accounts.manualSharedSecretPlaceholder')}
-                    value={manualSharedSecret}
-                    onChange={(e) => setManualSharedSecret(e.target.value)}
+                    autoComplete="off"
                   />
                 </div>
                 <div>
                   <label className="text-xs font-medium text-base-500 mb-1 block">
                     {t('accounts.manualIdentitySecret')}
                   </label>
-                  <Input
+                  <SecretInput
+                    ref={manualIdentitySecretRef}
                     placeholder={t('accounts.manualIdentitySecretPlaceholder')}
-                    value={manualIdentitySecret}
-                    onChange={(e) => setManualIdentitySecret(e.target.value)}
+                    autoComplete="off"
                   />
                 </div>
                 <div className="grid grid-cols-2 gap-2">
@@ -757,10 +769,10 @@ export function AccountsPage() {
                     <label className="text-xs font-medium text-base-500 mb-1 block">
                       {t('accounts.manualRevocation')}
                     </label>
-                    <Input
+                    <SecretInput
+                      ref={manualRevocationRef}
                       placeholder={t('accounts.manualRevocationPlaceholder')}
-                      value={manualRevocation}
-                      onChange={(e) => setManualRevocation(e.target.value)}
+                      autoComplete="off"
                     />
                   </div>
                 </div>
@@ -768,7 +780,7 @@ export function AccountsPage() {
                   <Button
                     variant="primary"
                     className="w-full"
-                    disabled={importBusy || !manualSharedSecret.trim() || !manualIdentitySecret.trim()}
+                    disabled={importBusy}
                     onClick={handleManualSubmit}
                   >
                     {importBusy ? t('accounts.importing') : t('common.save')}

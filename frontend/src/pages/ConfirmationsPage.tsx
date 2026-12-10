@@ -161,12 +161,18 @@ export function ConfirmationsPage() {
   };
 
   const handleBatch = async (accept: boolean, isAuto = false) => {
-    if (confirmations.length === 0 || batchBusy) return;
+    // Auto-Confirm must NEVER accept Steam login prompts (`type === 'login'`
+    // or `auth:` IDs) without explicit user action — only trade & market items.
+    const targets = isAuto
+      ? confirmations.filter((item) => (item.type === 'trade' || item.type === 'market') && !item.id.startsWith('auth:'))
+      : confirmations;
+
+    if (targets.length === 0 || batchBusy) return;
     if (!isAuto) {
       const actionName = accept ? t('confirmations.acceptAll') : t('confirmations.rejectAll');
       const accepted = await confirm({
         title: actionName,
-        message: t('confirmations.batchBody', { count: confirmations.length }),
+        message: t('confirmations.batchBody', { count: targets.length }),
         tone: accept ? 'default' : 'danger',
         confirmLabel: actionName
       });
@@ -177,12 +183,12 @@ export function ConfirmationsPage() {
     abortBatchRef.current = false;
     setMessage(null);
     let successCount = 0;
-    const total = confirmations.length;
+    const total = targets.length;
     setBatchProgress({ current: 0, total, percent: 0, successCount: 0 });
 
     for (let i = 0; i < total; i++) {
       if (abortBatchRef.current) break;
-      const item = confirmations[i];
+      const item = targets[i];
       let ok = false;
       try {
         ok = await steamApi.respond(item.accountId, item.id, item.nonce, accept);
@@ -227,16 +233,21 @@ export function ConfirmationsPage() {
     });
   };
 
+  const autoConfirmableCount = useMemo(
+    () => confirmations.filter((c) => (c.type === 'trade' || c.type === 'market') && !c.id.startsWith('auth:')).length,
+    [confirmations]
+  );
+
   // Auto-confirm effect.
   // handleBatch is intentionally omitted: it is recreated on every render, so
   // depending on it would re-trigger auto-confirm continuously. The listed
-  // state guards (batchBusy/loading/confirmations.length) are what gate it.
+  // state guards (batchBusy/loading/autoConfirmableCount) are what gate it.
   useEffect(() => {
-    if (autoConfirmEnabled && confirmations.length > 0 && !batchBusy && !loading) {
+    if (autoConfirmEnabled && autoConfirmableCount > 0 && !batchBusy && !loading) {
       handleBatch(true, true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoConfirmEnabled, confirmations.length, batchBusy, loading]);
+  }, [autoConfirmEnabled, autoConfirmableCount, batchBusy, loading]);
 
   const missingSessionAccounts = useMemo(() => {
     return accounts.filter(

@@ -6,11 +6,12 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { VaultLockGate } from './VaultLockGate';
 
 const vaultMock = vi.hoisted(() => ({
-  status: 'locked' as 'locked' | 'unlocked' | 'disabled',
+  status: 'locked' as 'locked' | 'unlocked' | 'disabled' | 'unavailable',
   loaded: true,
   passkey: false,
   passphrase: true,
   listeners: new Set<(status: string) => void>(),
+  loadConfig: vi.fn(async () => undefined),
   unlockPassphrase: vi.fn(async () => undefined),
   unlockPasskey: vi.fn(async () => undefined)
 }));
@@ -29,6 +30,7 @@ vi.mock('../services/vault', () => ({
   hasPasskey: () => vaultMock.passkey,
   hasPassphrase: () => vaultMock.passphrase,
   isVaultConfigLoaded: () => vaultMock.loaded,
+  loadVaultConfig: vaultMock.loadConfig,
   onVaultChange: (listener: (status: string) => void) => {
     vaultMock.listeners.add(listener);
     return () => vaultMock.listeners.delete(listener);
@@ -114,5 +116,18 @@ describe('VaultLockGate', () => {
 
     vaultMock.listeners.forEach((listener) => listener('locked'));
     await waitFor(() => expect(screen.queryByText('secret app content')).toBeNull());
+  });
+
+  it('fails closed when vault storage is unavailable', () => {
+    vaultMock.status = 'unavailable';
+    render(
+      <VaultLockGate>
+        <div>secret app content</div>
+      </VaultLockGate>
+    );
+
+    expect(screen.queryByText('secret app content')).toBeNull();
+    expect(screen.getByText('vault.unavailableTitle')).toBeTruthy();
+    expect(screen.getByText('vault.retry')).toBeTruthy();
   });
 });

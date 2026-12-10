@@ -50,12 +50,15 @@ describe('vaultCrypto', () => {
     await expect(decryptField(second.key, 'acc_1', 'sharedSecret', blob)).rejects.toThrow();
   });
 
-  it('round-trips the data key through a passphrase', async () => {
+  it('round-trips the data key through a passphrase using v3 HKDF-SHA3-512', async () => {
     const { raw } = await createDataKey();
     const envelope = await wrapWithPassphrase(raw, 'correct horse battery');
 
+    expect(envelope.v).toBe(3);
     expect(envelope.salt).toBeTruthy();
-    expect(envelope.kdf).toMatch(/argon2id|pbkdf2-sha256/);
+    expect(envelope.hkdfSalt).toBeTruthy();
+    expect(envelope.kdf).toMatch(/argon2id-sha3-512|pbkdf2-sha512/);
+    expect(envelope.kdf).not.toBe('pbkdf2-sha256');
 
     const unwrapped = await unwrapWithPassphrase(envelope, 'correct horse battery');
     expect(Array.from(unwrapped)).toEqual(Array.from(raw));
@@ -64,6 +67,18 @@ describe('vaultCrypto', () => {
     const key = await importDataKey(unwrapped);
     const blob = await encryptField(key, 'acc_1', 'sharedSecret', SECRET);
     await expect(decryptField(key, 'acc_1', 'sharedSecret', blob)).resolves.toBe(SECRET);
+  });
+
+  it('round-trips through the v3 PBKDF2-SHA-512 fallback KDF', async () => {
+    const { raw } = await createDataKey();
+    const envelope = await wrapWithPassphrase(raw, 'fallback passphrase', 'pbkdf2-sha512');
+
+    expect(envelope.v).toBe(3);
+    expect(envelope.kdf).toBe('pbkdf2-sha512');
+    expect(envelope.hkdfSalt).toBeTruthy();
+
+    const unwrapped = await unwrapWithPassphrase(envelope, 'fallback passphrase');
+    expect(Array.from(unwrapped)).toEqual(Array.from(raw));
   });
 
   it('is deterministic per passphrase and salt, and differs per salt', async () => {
@@ -129,20 +144,39 @@ describe('vaultCrypto', () => {
     expect(first.blob.iv).not.toBe(second.blob.iv);
   });
 
-  it('round-trips the data key through a PRF key', async () => {
+  it('round-trips the data key through a v3 PRF key with HKDF-SHA3-512', async () => {
     const { raw } = await createDataKey();
     const prfKey = crypto.getRandomValues(new Uint8Array(32));
-    const blob = await wrapWithPrfKey(prfKey, raw);
+    const wrapped = await wrapWithPrfKey(prfKey, raw);
 
-    const unwrapped = await unwrapWithPrfKey(prfKey, blob);
+    expect(wrapped.v).toBe(3);
+    expect(wrapped.hkdfSalt).toBeTruthy();
+
+    const unwrapped = await unwrapWithPrfKey(prfKey, wrapped);
+    expect(Array.from(unwrapped)).toEqual(Array.from(raw));
+  });
+
+  it('still opens legacy v2 raw-PRF envelopes for migration', async () => {
+    const { raw } = await createDataKey();
+    const prfKey = crypto.getRandomValues(new Uint8Array(32));
+    const legacyAesKey = await crypto.subtle.importKey(
+      'raw',
+      prfKey as BufferSource,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+    const legacyBlob = await encryptField(legacyAesKey, 'vault', 'dek-prf', uint8ArrayToBase64(raw));
+
+    const unwrapped = await unwrapWithPrfKey(prfKey, legacyBlob);
     expect(Array.from(unwrapped)).toEqual(Array.from(raw));
   });
 
   it('rejects a PRF key from another credential', async () => {
     const { raw } = await createDataKey();
-    const blob = await wrapWithPrfKey(crypto.getRandomValues(new Uint8Array(32)), raw);
+    const wrapped = await wrapWithPrfKey(crypto.getRandomValues(new Uint8Array(32)), raw);
     const otherKey = crypto.getRandomValues(new Uint8Array(32));
 
-    await expect(unwrapWithPrfKey(otherKey, blob)).rejects.toThrow();
+    await expect(unwrapWithPrfKey(otherKey, wrapped)).rejects.toThrow();
   });
 });

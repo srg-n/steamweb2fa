@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { extractSteamIdFromToken, SteamAuthService } from './steamAuth';
+import { extractSteamIdFromToken, isAllowedSteamTransferUrl, SteamAuthService } from './steamAuth';
 import type { StoredAccount, AppSettings } from './storage';
 
 describe('extractSteamIdFromToken', () => {
@@ -39,7 +39,12 @@ describe('SteamAuthService session refresh', () => {
   const service = new SteamAuthService();
   const dummySettings: AppSettings = {
     theme: 'dark',
-    language: 'tr'
+    language: 'tr',
+    timeOffsetSec: 0,
+    lastTimeSync: null,
+    autoRefreshTradesSec: 30,
+    vibrateOnCopy: false,
+    compactView: false
   };
 
   it('returns error if refreshToken is missing', async () => {
@@ -48,7 +53,8 @@ describe('SteamAuthService session refresh', () => {
       alias: 'Main',
       accountName: 'testuser',
       steamid: '76561198012345678',
-      secretFields: [],
+      sharedSecret: 'dummy_shared',
+      identitySecret: 'dummy_identity',
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -68,10 +74,11 @@ describe('SteamAuthService session refresh', () => {
       alias: 'Main',
       accountName: 'testuser',
       steamid: '76561198012345678',
+      sharedSecret: 'dummy_shared',
+      identitySecret: 'dummy_identity',
       session: {
         refreshToken: expiredToken
       },
-      secretFields: ['session.refreshToken'],
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -86,11 +93,11 @@ describe('SteamAuthService session refresh', () => {
       alias: 'Main',
       accountName: 'testuser',
       steamid: '76561198012345678',
+      sharedSecret: 'dummy_shared',
       identitySecret: 'dummy_secret',
       session: {
         refreshToken: 'dummy_token'
       },
-      secretFields: ['identitySecret', 'session.refreshToken'],
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -109,5 +116,23 @@ describe('SteamAuthService session refresh', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+describe('isAllowedSteamTransferUrl', () => {
+  it('allows HTTPS Steam origins', () => {
+    expect(isAllowedSteamTransferUrl('https://steamcommunity.com/login/settoken')).toBe(true);
+    expect(isAllowedSteamTransferUrl('https://store.steampowered.com/login/settoken')).toBe(true);
+    expect(isAllowedSteamTransferUrl('https://help.steampowered.com/login/settoken')).toBe(true);
+    expect(isAllowedSteamTransferUrl('https://steam.tv/login/settoken')).toBe(true);
+  });
+
+  it('rejects non-HTTPS and non-Steam or spoofed URLs', () => {
+    expect(isAllowedSteamTransferUrl('http://steamcommunity.com/login/settoken')).toBe(false);
+    expect(isAllowedSteamTransferUrl('https://evil.com/login/settoken')).toBe(false);
+    expect(isAllowedSteamTransferUrl('https://steamcommunity.com.evil.com/login/settoken')).toBe(false);
+    expect(isAllowedSteamTransferUrl('https://evil.com/?r=https://steamcommunity.com')).toBe(false);
+    expect(isAllowedSteamTransferUrl('javascript:alert(1)')).toBe(false);
+    expect(isAllowedSteamTransferUrl('not-a-url')).toBe(false);
   });
 });

@@ -2,9 +2,12 @@
  * Vault state machine.
  *
  * Responsibilities:
- *  - own the single in-memory data encryption key (never persisted in the clear),
- *  - persist only *wrapped* copies of that key (passkey/PRF and/or passphrase),
- *  - expose lock/unlock state so the UI can gate access to secrets,
+ *  - own the single in-memory non-extractable data encryption key (never
+ *    persisted in the clear, and raw DEK bytes are never kept in memory),
+ *  - persist only wrapped copies of that key (WebAuthn PRF + HKDF-SHA3-512
+ *    and/or Argon2id / PBKDF2-SHA-512 + HKDF-SHA3-512),
+ *  - transparently upgrade legacy v2/SHA-256 vaults to v3 on unlock,
+ *  - fail closed (`unavailable`) if vault metadata cannot be read on startup,
  *  - auto-lock on inactivity.
  *
  * This module never imports `storage` (which imports it) to keep the
@@ -16,33 +19,54 @@ import {
   decryptField,
   encryptField,
   importDataKey,
+  isLegacyPassphraseEnvelope,
+  isLegacyPrfEnvelope,
   randomSalt,
   unwrapWithPassphrase,
   unwrapWithPrfKey,
+  wipeBytes,
   wrapWithPassphrase,
   wrapWithPrfKey,
   type EncryptedBlob,
-  type PassphraseEnvelope
+  type PassphraseEnvelope,
+  type PassphraseKdfKind
 } from './vaultCrypto';
 import { derivePrfKey, enrollPrfCredential, type PrfCredential } from './prfVault';
 import { base64ToUint8Array, uint8ArrayToBase64 } from './steamCrypto';
 import { VaultError, type VaultErrorCode } from './vaultErrors';
 
-export type VaultStatus = 'disabled' | 'locked' | 'unlocked';
+export type VaultStatus = 'disabled' | 'locked' | 'unlocked' | 'unavailable';
 
 export type VaultRecoveryEnvelope = PassphraseEnvelope;
 
+export interface VaultPrfEntry {
+  credential: PrfCredential;
+  salt: string;
+  /** Envelope version: 3 = HKDF-SHA3-512; omitted or 2 = legacy raw PRF key. */
+  v?: 2 | 3;
+  hkdfSalt?: string;
+  blob: EncryptedBlob;
+}
+
 export interface VaultConfig {
-  version: 2;
+  version: 2 | 3;
   enabled: boolean;
   createdAt: string;
   autoLockSec: number;
   /** Probe encrypted with the DEK: proves an unlock produced the right key. */
   check: EncryptedBlob;
-  /** Wrapped by a WebAuthn passkey via the PRF extension. */
-  prf?: { credential: PrfCredential; salt: string; blob: EncryptedBlob } | null;
-  /** Wrapped by PBKDF2-SHA-256 from a recovery passphrase. */
+  /** Wrapped by a WebAuthn passkey via the PRF extension + HKDF-SHA3-512 (v3). */
+  prf?: VaultPrfEntry | null;
+  /** Wrapped by Argon2id / PBKDF2-SHA-512 + HKDF-SHA3-512 from a recovery passphrase (v3). */
   passphrase?: VaultRecoveryEnvelope | null;
+}
+
+export interface VaultCryptoSummary {
+  version: 2 | 3;
+  isHardenedV3: boolean;
+  kdf: PassphraseKdfKind | null;
+  prfHardened: boolean;
+  hasLegacyMethod: boolean;
 }
 
 export const VAULT_CONFIG_KEY = 'vault_config';
@@ -54,13 +78,6 @@ const DEFAULT_AUTO_LOCK_SEC = 300;
 const MIN_AUTO_LOCK_SEC = 30;
 const MIN_PASSPHRASE_LENGTH = 8;
 
-/**
- * Remembers that this device created a passkey but could not derive a vault
- * key from it (older Windows Hello, some security keys). The settings screen
- * then hides the option instead of asking the user to authenticate again for a
- * result we already know. Clearing it is one click, so an OS update can be
- * followed by a retry.
- */
 export const PRF_UNAVAILABLE_KEY = 'sw_prf_unavailable';
 
 export function isPrfKnownUnavailable(): boolean {
@@ -105,10 +122,10 @@ interface VaultPersistence {
 
 let persistence: VaultPersistence | null = null;
 let config: VaultConfig | null = null;
+/** Non-extractable DEK handle. Raw key bytes are never kept in memory. */
 let dek: CryptoKey | null = null;
-/** Raw DEK bytes, held only while unlocked so recovery copies can be re-wrapped. */
-let dekRaw: Uint8Array | null = null;
 let loaded = false;
+let unavailable = false;
 const listeners = new Set<(status: VaultStatus) => void>();
 
 export function configureVaultPersistence(next: VaultPersistence): void {
@@ -116,6 +133,7 @@ export function configureVaultPersistence(next: VaultPersistence): void {
 }
 
 function status(): VaultStatus {
+  if (unavailable) return 'unavailable';
   if (!config?.enabled) return 'disabled';
   return dek ? 'unlocked' : 'locked';
 }
@@ -138,15 +156,24 @@ export function getVaultConfig(): VaultConfig | null {
   return config;
 }
 
+export function getVaultCryptoSummary(): VaultCryptoSummary | null {
+  if (!config?.enabled) return null;
+  const legacyPw = isLegacyPassphraseEnvelope(config.passphrase);
+  const legacyPrf = isLegacyPrfEnvelope(config.prf);
+  const hasLegacyMethod = legacyPw || legacyPrf;
+  return {
+    version: config.version === 3 && !hasLegacyMethod ? 3 : 2,
+    isHardenedV3: config.version === 3 && !hasLegacyMethod,
+    kdf: config.passphrase?.kdf ?? null,
+    prfHardened: Boolean(config.prf && !legacyPrf),
+    hasLegacyMethod
+  };
+}
+
 export function isVaultUnlocked(): boolean {
   return Boolean(dek);
 }
 
-/**
- * False until the vault metadata has been read from IndexedDB. Callers must
- * treat "unknown" as "locked": reading a record before the config is loaded
- * would look like an unencrypted database.
- */
 export function isVaultConfigLoaded(): boolean {
   return loaded;
 }
@@ -167,21 +194,27 @@ export function requireVaultKey(): CryptoKey {
 
 export async function loadVaultConfig(): Promise<void> {
   if (!persistence) {
+    unavailable = false;
     loaded = true;
     emit();
     return;
   }
   config = await persistence.load();
+  unavailable = false;
   loaded = true;
   emit();
 }
 
 /**
- * Called when the metadata cannot be read at all (unusable storage). The app
- * must not wait forever for a vault that will never be described.
+ * Called when vault metadata could not be read on startup (e.g. blocked or
+ * timed-out IndexedDB while IndexedDB itself exists). Fails closed by moving
+ * the vault into `unavailable` rather than `disabled`, so the UI cannot
+ * bypass a real locked vault or downgrade new writes to plain text.
  */
 export function markVaultConfigUnavailable(): void {
   config = null;
+  dek = null;
+  unavailable = true;
   loaded = true;
   emit();
 }
@@ -190,14 +223,8 @@ export function markVaultConfigUnavailable(): void {
 // Locking
 // ---------------------------------------------------------------------------
 
-function wipe(bytes: Uint8Array | null): void {
-  if (bytes) bytes.fill(0);
-}
-
-/** Drops the DEK from memory. */
+/** Drops the DEK handle from memory. */
 export function lockVault(): void {
-  wipe(dekRaw);
-  dekRaw = null;
   dek = null;
   emit();
 }
@@ -214,10 +241,6 @@ export function touchVault(): void {
 /**
  * Locks the vault after a period of inactivity. Returns a cleanup function
  * for the caller to use as an effect teardown.
- *
- * Deliberately does NOT lock on `visibilitychange`: switching to another tab
- * momentarily is a normal part of using the app (copying a code, checking a
- * trade offer), and the inactivity timer already covers "left the computer".
  */
 export function attachAutoLock(): () => void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return () => undefined;
@@ -253,9 +276,8 @@ async function buildCheck(key: CryptoKey): Promise<EncryptedBlob> {
 }
 
 /**
- * Creates a new DEK, stores the requested wrapped copies and opens the vault.
- * At least one unlock method is mandatory so the vault can never become
- * permanently unreadable.
+ * Creates a new v3 DEK, stores the requested wrapped copies and opens the vault.
+ * Raw key material is wiped before returning.
  */
 export async function enableVault(options: EnableVaultOptions): Promise<VaultConfig> {
   if (!persistence) throw new Error('Vault storage is not ready.');
@@ -275,88 +297,94 @@ export async function enableVault(options: EnableVaultOptions): Promise<VaultCon
   }
 
   const { key, raw } = await createDataKey();
-  const next: VaultConfig = {
-    version: 2,
-    enabled: true,
-    createdAt: new Date().toISOString(),
-    autoLockSec: DEFAULT_AUTO_LOCK_SEC,
-    check: await buildCheck(key),
-    prf: null,
-    passphrase: null
-  };
+  try {
+    const next: VaultConfig = {
+      version: 3,
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      autoLockSec: DEFAULT_AUTO_LOCK_SEC,
+      check: await buildCheck(key),
+      prf: null,
+      passphrase: null
+    };
 
-  if (options.usePasskey) {
-    // One prompt: the salt is handed to the authenticator while the passkey is
-    // created, so the vault key comes back with it. Devices that cannot derive
-    // a key here are skipped instead of prompting a second time.
-    try {
-      const salt = randomSalt();
-      const credential = await enrollPrfCredential(options.userName || 'SteamGuard user', salt);
+    if (options.usePasskey) {
+      try {
+        const salt = randomSalt();
+        const credential = await enrollPrfCredential(options.userName || 'SteamGuard user', salt);
 
-      if (credential.prfKey) {
-        next.prf = {
-          credential: { credentialId: credential.credentialId },
-          salt: uint8ArrayToBase64(salt),
-          blob: await wrapWithPrfKey(credential.prfKey, raw)
-        };
-      } else if (!options.usePassphrase) {
-        throw new VaultError(
-          'prf_unsupported',
-          'This device cannot derive a vault key. Add a recovery passphrase and try again.'
-        );
-      } else {
+        if (credential.prfKey) {
+          try {
+            const wrapped = await wrapWithPrfKey(credential.prfKey, raw);
+            next.prf = {
+              credential: { credentialId: credential.credentialId },
+              salt: uint8ArrayToBase64(salt),
+              v: wrapped.v,
+              hkdfSalt: wrapped.hkdfSalt,
+              blob: wrapped.blob
+            };
+          } finally {
+            wipeBytes(credential.prfKey);
+          }
+        } else if (!options.usePassphrase) {
+          throw new VaultError(
+            'prf_unsupported',
+            'This device cannot derive a vault key. Add a recovery passphrase and try again.'
+          );
+        } else {
+          markPrfUnavailable();
+          console.warn(
+            '[SteamGuard] The passkey was created but this device derives no vault key; using the recovery passphrase.'
+          );
+        }
+      } catch (err) {
+        if (!options.usePassphrase) throw err;
         markPrfUnavailable();
         console.warn(
-          '[SteamGuard] The passkey was created but this device derives no vault key; using the recovery passphrase.'
+          '[SteamGuard] Passkey unusable for the vault; falling back to the recovery passphrase.',
+          err
         );
       }
-    } catch (err) {
-      if (!options.usePassphrase) throw err;
-      markPrfUnavailable();
-      console.warn(
-        '[SteamGuard] Passkey unusable for the vault; falling back to the recovery passphrase.',
-        err
-      );
     }
-  }
 
-  if (options.usePassphrase) {
-    next.passphrase = await wrapWithPassphrase(raw, options.passphrase as string);
-  }
+    if (options.usePassphrase) {
+      next.passphrase = await wrapWithPassphrase(raw, options.passphrase as string);
+    }
 
-  await persistence.save(next);
-  config = next;
-  dek = key;
-  dekRaw = raw;
-  emit();
-  touchVault();
-  return next;
+    await persistence.save(next);
+    config = next;
+    dek = key;
+    unavailable = false;
+    emit();
+    touchVault();
+    return next;
+  } finally {
+    wipeBytes(raw);
+  }
 }
 
 /**
- * Turns the vault off. `flushPlaintext` must first rewrite every record in the
- * clear, otherwise the stored data would stay encrypted with a key we are
+ * Turns the vault off. `migrateToPlaintext` must first rewrite every record in
+ * the clear, otherwise the stored data would stay encrypted with a key we are
  * about to discard.
  */
 export async function disableVault(): Promise<void> {
   if (!persistence) return;
   await persistence.clear();
   config = null;
-  wipe(dekRaw);
-  dekRaw = null;
   dek = null;
+  unavailable = false;
   loaded = true;
   emit();
 }
 
 // ---------------------------------------------------------------------------
-// Unlocking
+// Unlocking & transparent v2 -> v3 auto-upgrade
 // ---------------------------------------------------------------------------
 
 async function adoptKey(raw: Uint8Array): Promise<void> {
   const key = await importDataKey(raw);
   if (!config?.check) {
-    wipe(raw);
     throw new VaultLockedError('Vault metadata is incomplete.');
   }
 
@@ -364,29 +392,57 @@ async function adoptKey(raw: Uint8Array): Promise<void> {
   try {
     probe = await decryptField(key, CHECK_RECORD, CHECK_FIELD, config.check);
   } catch {
-    wipe(raw);
     throw new VaultLockedError('Unlocked with the wrong key.');
   }
 
   if (probe !== CHECK_PLAINTEXT) {
-    wipe(raw);
     throw new VaultLockedError('Unlocked with the wrong key.');
   }
 
   dek = key;
-  dekRaw = raw;
+  unavailable = false;
   emit();
   touchVault();
+}
+
+function prfPayloadFromEntry(entry: VaultPrfEntry) {
+  if (entry.v === 3 && entry.hkdfSalt) {
+    return { v: 3 as const, hkdfSalt: entry.hkdfSalt, blob: entry.blob };
+  }
+  return entry.blob;
 }
 
 export async function unlockWithPasskey(): Promise<void> {
   if (!config?.prf) throw new VaultLockedError('No passkey is registered for this vault.', 'no_passkey');
   const salt = base64ToUint8Array(config.prf.salt);
+  let prfKey: Uint8Array | null = null;
+  let raw: Uint8Array | null = null;
   try {
-    const prfKey = await derivePrfKey(config.prf.credential, salt);
-    await adoptKey(await unwrapWithPrfKey(prfKey, config.prf.blob));
+    prfKey = await derivePrfKey(config.prf.credential, salt);
+    raw = await unwrapWithPrfKey(prfKey, prfPayloadFromEntry(config.prf));
+    await adoptKey(raw);
+
+    // Transparently upgrade legacy v2 raw-PRF envelope to v3 (HKDF-SHA3-512).
+    if (config && config.prf && isLegacyPrfEnvelope(config.prf)) {
+      const upgraded = await wrapWithPrfKey(prfKey, raw);
+      config.prf = {
+        credential: config.prf.credential,
+        salt: config.prf.salt,
+        v: upgraded.v,
+        hkdfSalt: upgraded.hkdfSalt,
+        blob: upgraded.blob
+      };
+      if (!isLegacyPassphraseEnvelope(config.passphrase)) {
+        config.version = 3;
+      }
+      await persistence?.save(config);
+      emit();
+    }
   } catch (err) {
     throw asUnlockError(err);
+  } finally {
+    wipeBytes(prfKey);
+    wipeBytes(raw);
   }
 }
 
@@ -394,18 +450,27 @@ export async function unlockWithPassphrase(passphrase: string): Promise<void> {
   if (!config?.passphrase) {
     throw new VaultLockedError('No recovery passphrase is set.', 'no_passphrase');
   }
+  let raw: Uint8Array | null = null;
   try {
-    await adoptKey(await unwrapWithPassphrase(config.passphrase, passphrase));
+    raw = await unwrapWithPassphrase(config.passphrase, passphrase);
+    await adoptKey(raw);
+
+    // Transparently upgrade legacy v2 (pbkdf2-sha256 / 19 MiB argon2id) to v3.
+    if (config && isLegacyPassphraseEnvelope(config.passphrase)) {
+      config.passphrase = await wrapWithPassphrase(raw, passphrase);
+      if (!isLegacyPrfEnvelope(config.prf)) {
+        config.version = 3;
+      }
+      await persistence?.save(config);
+      emit();
+    }
   } catch (err) {
     throw asUnlockError(err);
+  } finally {
+    wipeBytes(raw);
   }
 }
 
-/**
- * WebCrypto rejects with an `OperationError` whose message is an empty string,
- * which would leave the user staring at a silent, unresponsive button. Every
- * unlock failure therefore ends up with a message the UI can show.
- */
 function asUnlockError(err: unknown): VaultLockedError {
   if (err instanceof VaultLockedError && err.message) return err;
   const detail = err instanceof Error && err.message ? err.message : '';
@@ -418,19 +483,26 @@ function asUnlockError(err: unknown): VaultLockedError {
 }
 
 // ---------------------------------------------------------------------------
-// Recovery management
+// Recovery management (zero persistent raw DEK in memory)
 // ---------------------------------------------------------------------------
 
-/** Recovers the raw DEK through an already-authenticated method. */
+/** Recovers the raw DEK transiently via passkey. Caller MUST wipe the result. */
 async function rawDekViaPasskey(): Promise<Uint8Array> {
   if (!config?.prf) throw new VaultLockedError();
   const prfKey = await derivePrfKey(config.prf.credential, base64ToUint8Array(config.prf.salt));
-  return unwrapWithPrfKey(prfKey, config.prf.blob);
+  try {
+    return await unwrapWithPrfKey(prfKey, prfPayloadFromEntry(config.prf));
+  } finally {
+    wipeBytes(prfKey);
+  }
 }
 
-/** Adds a recovery passphrase to a vault that has none. */
+/**
+ * Adds a recovery passphrase to a passkey-only vault. Re-authenticates the
+ * passkey transiently so the raw DEK never has to sit in memory while unlocked.
+ */
 export async function addPassphrase(passphrase: string): Promise<void> {
-  if (!config || !dek || !dekRaw) throw new VaultLockedError();
+  if (!config || !dek) throw new VaultLockedError();
   if (config.passphrase) throw new Error('A recovery passphrase is already set.');
   if (passphrase.length < MIN_PASSPHRASE_LENGTH) {
     throw new VaultError(
@@ -439,7 +511,15 @@ export async function addPassphrase(passphrase: string): Promise<void> {
     );
   }
 
-  config.passphrase = await wrapWithPassphrase(dekRaw, passphrase);
+  const raw = await rawDekViaPasskey();
+  try {
+    config.passphrase = await wrapWithPassphrase(raw, passphrase);
+    if (!isLegacyPrfEnvelope(config.prf)) {
+      config.version = 3;
+    }
+  } finally {
+    wipeBytes(raw);
+  }
   await persistence!.save(config);
   emit();
 }
@@ -454,7 +534,6 @@ export async function changePassphrase(currentPassphrase: string, nextPassphrase
     );
   }
 
-  // Prove the old passphrase first, then re-wrap whatever it unwrapped.
   let raw: Uint8Array;
   try {
     raw = await unwrapWithPassphrase(config.passphrase, currentPassphrase);
@@ -462,8 +541,14 @@ export async function changePassphrase(currentPassphrase: string, nextPassphrase
     throw asUnlockError(err);
   }
 
-  config.passphrase = await wrapWithPassphrase(raw, nextPassphrase);
-  wipe(raw);
+  try {
+    config.passphrase = await wrapWithPassphrase(raw, nextPassphrase);
+    if (!isLegacyPrfEnvelope(config.prf)) {
+      config.version = 3;
+    }
+  } finally {
+    wipeBytes(raw);
+  }
   await persistence!.save(config);
   emit();
 }
@@ -482,13 +567,18 @@ export async function removePassphrase(passphrase: string): Promise<void> {
     throw asUnlockError(err);
   }
 
-  // Sanity check that the passphrase we were given is really the right one.
-  const key = await importDataKey(raw);
-  const probe = await decryptField(key, CHECK_RECORD, CHECK_FIELD, config.check);
-  wipe(raw);
-  if (probe !== CHECK_PLAINTEXT) throw new VaultLockedError('Wrong passphrase.', 'wrong_key');
+  try {
+    const key = await importDataKey(raw);
+    const probe = await decryptField(key, CHECK_RECORD, CHECK_FIELD, config.check);
+    if (probe !== CHECK_PLAINTEXT) throw new VaultLockedError('Wrong passphrase.', 'wrong_key');
+  } finally {
+    wipeBytes(raw);
+  }
 
   config.passphrase = null;
+  if (!isLegacyPrfEnvelope(config.prf)) {
+    config.version = 3;
+  }
   await persistence!.save(config);
   emit();
 }
@@ -501,24 +591,55 @@ export async function setAutoLock(seconds: number): Promise<void> {
   emit();
 }
 
-/** Re-wraps the DEK under a freshly enrolled passkey (keeps the passphrase). */
-export async function addPasskey(userName?: string): Promise<void> {
-  if (!config || !dekRaw) throw new VaultLockedError();
+/**
+ * Re-wraps the DEK under a freshly enrolled passkey (keeps the passphrase).
+ * Requires either `currentPassphrase` or an existing passkey so the raw DEK
+ * is never retained in memory.
+ */
+export async function addPasskey(userName?: string, currentPassphrase?: string): Promise<void> {
+  if (!config || !dek) throw new VaultLockedError();
 
-  const salt = randomSalt();
-  const credential = await enrollPrfCredential(userName || 'SteamGuard user', salt);
-  if (!credential.prfKey) {
-    throw new VaultError(
-      'prf_unsupported',
-      'This device cannot derive a vault key from a passkey.'
-    );
+  let raw: Uint8Array;
+  if (currentPassphrase && config.passphrase) {
+    try {
+      raw = await unwrapWithPassphrase(config.passphrase, currentPassphrase);
+    } catch (err) {
+      throw asUnlockError(err);
+    }
+  } else if (config.prf) {
+    raw = await rawDekViaPasskey();
+  } else {
+    throw new VaultLockedError('Current passphrase is required to add a passkey.', 'no_passphrase');
   }
 
-  config.prf = {
-    credential: { credentialId: credential.credentialId },
-    salt: uint8ArrayToBase64(salt),
-    blob: await wrapWithPrfKey(credential.prfKey, dekRaw)
-  };
+  try {
+    const salt = randomSalt();
+    const credential = await enrollPrfCredential(userName || 'SteamGuard user', salt);
+    if (!credential.prfKey) {
+      throw new VaultError(
+        'prf_unsupported',
+        'This device cannot derive a vault key from a passkey.'
+      );
+    }
+
+    try {
+      const wrapped = await wrapWithPrfKey(credential.prfKey, raw);
+      config.prf = {
+        credential: { credentialId: credential.credentialId },
+        salt: uint8ArrayToBase64(salt),
+        v: wrapped.v,
+        hkdfSalt: wrapped.hkdfSalt,
+        blob: wrapped.blob
+      };
+      if (!isLegacyPassphraseEnvelope(config.passphrase)) {
+        config.version = 3;
+      }
+    } finally {
+      wipeBytes(credential.prfKey);
+    }
+  } finally {
+    wipeBytes(raw);
+  }
   await persistence!.save(config);
   emit();
 }

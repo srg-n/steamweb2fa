@@ -23,7 +23,7 @@ function extraConnectOrigins(env: Record<string, string>): string {
     .map((value) => value.trim())
     .filter(Boolean);
 
-  if (origins.length === 0) return ' https: blob: data:';
+  if (origins.length === 0) return ' https:';
   return ` ${origins.join(' ')}`;
 }
 

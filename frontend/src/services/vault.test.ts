@@ -19,11 +19,12 @@ vi.mock('./prfVault', () => ({
   }),
   enrollPrfCredential: vi.fn(async () => {
     prfMock.enrolled = true;
+    // Return a fresh copy each call because vault wipes prfKey buffers after use.
     return prfMock.canDerive
-      ? { credentialId: 'cred_1', prfKey: prfMock.secret }
+      ? { credentialId: 'cred_1', prfKey: new Uint8Array(prfMock.secret) }
       : { credentialId: 'cred_1' };
   }),
-  derivePrfKey: vi.fn(async () => prfMock.secret)
+  derivePrfKey: vi.fn(async () => new Uint8Array(prfMock.secret))
 }));
 
 type VaultModule = typeof import('./vault');
@@ -313,5 +314,143 @@ describe('vault state machine', () => {
 
     await vault.setAutoLock(900);
     expect(vault.getVaultConfig()?.autoLockSec).toBe(900);
+  });
+
+  it('creates new vaults directly at v3 with hardened KDF and PRF HKDF-SHA3-512', async () => {
+    const { vault } = await loadVault();
+    await vault.loadVaultConfig();
+    const cfg = await vault.enableVault({
+      usePasskey: true,
+      usePassphrase: true,
+      passphrase: PASSPHRASE
+    });
+
+    expect(cfg.version).toBe(3);
+    expect(cfg.passphrase?.v).toBe(3);
+    expect(cfg.passphrase?.kdf).not.toBe('pbkdf2-sha256');
+    expect(cfg.prf?.v).toBe(3);
+    expect(cfg.prf?.hkdfSalt).toBeTruthy();
+    expect(vault.getVaultCryptoSummary()?.isHardenedV3).toBe(true);
+  });
+
+  it('auto-upgrades a legacy v2 PBKDF2-SHA-256 vault to v3 upon passphrase unlock', async () => {
+    const { createDataKey, encryptField } = await import('./vaultCrypto');
+    const { uint8ArrayToBase64 } = await import('./steamCrypto');
+    const { key, raw } = await createDataKey();
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const material = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(PASSPHRASE),
+      'PBKDF2',
+      false,
+      ['deriveKey']
+    );
+    const legacyWrapKey = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: salt as BufferSource, iterations: 600_000, hash: 'SHA-256' },
+      material,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+    const legacyConfig = {
+      version: 2,
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      autoLockSec: 300,
+      check: await encryptField(key, 'vault', 'check', 'steamguard-vault-ok'),
+      prf: null,
+      passphrase: {
+        kdf: 'pbkdf2-sha256',
+        salt: uint8ArrayToBase64(salt),
+        iterations: 600_000,
+        blob: await encryptField(legacyWrapKey, 'vault', 'dek', uint8ArrayToBase64(raw))
+      }
+    };
+
+    const persistence = createFakePersistence();
+    persistence.store.value = legacyConfig;
+
+    const { vault } = await loadVault(persistence);
+    await vault.loadVaultConfig();
+    expect(vault.getVaultCryptoSummary()?.isHardenedV3).toBe(false);
+
+    await vault.unlockWithPassphrase(PASSPHRASE);
+
+    expect(persistence.store.value.version).toBe(3);
+    expect(persistence.store.value.passphrase.v).toBe(3);
+    expect(persistence.store.value.passphrase.kdf).not.toBe('pbkdf2-sha256');
+    expect(persistence.store.value.passphrase.hkdfSalt).toBeTruthy();
+    expect(vault.getVaultCryptoSummary()?.isHardenedV3).toBe(true);
+
+    // Must still reopen cleanly after locking
+    vault.lockVault();
+    await vault.unlockWithPassphrase(PASSPHRASE);
+    expect(vault.getVaultStatus()).toBe('unlocked');
+  });
+
+  it('auto-upgrades a legacy v2 raw-PRF vault to v3 upon passkey unlock', async () => {
+    const { createDataKey, encryptField } = await import('./vaultCrypto');
+    const { uint8ArrayToBase64 } = await import('./steamCrypto');
+    const { key, raw } = await createDataKey();
+    const legacyPrfKey = await crypto.subtle.importKey(
+      'raw',
+      prfMock.secret as BufferSource,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+    const legacyConfig = {
+      version: 2,
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      autoLockSec: 300,
+      check: await encryptField(key, 'vault', 'check', 'steamguard-vault-ok'),
+      prf: {
+        credential: { credentialId: 'cred_1' },
+        salt: uint8ArrayToBase64(crypto.getRandomValues(new Uint8Array(32))),
+        blob: await encryptField(legacyPrfKey, 'vault', 'dek-prf', uint8ArrayToBase64(raw))
+      },
+      passphrase: null
+    };
+
+    const persistence = createFakePersistence();
+    persistence.store.value = legacyConfig;
+
+    const { vault } = await loadVault(persistence);
+    await vault.loadVaultConfig();
+    expect(vault.getVaultCryptoSummary()?.isHardenedV3).toBe(false);
+
+    await vault.unlockWithPasskey();
+
+    expect(persistence.store.value.version).toBe(3);
+    expect(persistence.store.value.prf.v).toBe(3);
+    expect(persistence.store.value.prf.hkdfSalt).toBeTruthy();
+    expect(vault.getVaultCryptoSummary()?.isHardenedV3).toBe(true);
+
+    vault.lockVault();
+    await vault.unlockWithPasskey();
+    expect(vault.getVaultStatus()).toBe('unlocked');
+  });
+
+  it('adds a recovery passphrase transiently without holding raw DEK in memory', async () => {
+    const { vault } = await loadVault();
+    await vault.loadVaultConfig();
+    await vault.enableVault({ usePasskey: true, usePassphrase: false });
+
+    await vault.addPassphrase(PASSPHRASE);
+    expect(vault.hasPassphrase()).toBe(true);
+
+    vault.lockVault();
+    await vault.unlockWithPassphrase(PASSPHRASE);
+    expect(vault.getVaultStatus()).toBe('unlocked');
+  });
+
+  it('fails closed with unavailable status when metadata cannot be read', async () => {
+    const { vault } = await loadVault();
+    vault.markVaultConfigUnavailable();
+
+    expect(vault.getVaultStatus()).toBe('unavailable');
+    expect(vault.isVaultConfigLoaded()).toBe(true);
+    expect(() => vault.requireVaultKey()).toThrow(vault.VaultLockedError);
   });
 });

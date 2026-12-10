@@ -240,6 +240,49 @@ describe('storage: encrypted records', () => {
     expect(await readRawRecord(storage, 'vault_config')).toBeUndefined();
     expect(vault.getVaultStatus()).toBe('disabled');
   });
+
+  it('deletes the encrypted proxy secret when explicitly cleared while unlocked', async () => {
+    const { db, vault, storage } = await boot();
+    await vault.enableVault({ usePasskey: false, usePassphrase: true, passphrase: PASSPHRASE });
+    await db.saveSettings({ corsProxyUrl: 'https://proxy.dev', corsProxySecret: 'my-secret' });
+    expect((await db.getSettings()).corsProxySecret).toBe('my-secret');
+
+    // Updating an unrelated setting must keep the secret intact.
+    await db.saveSettings({ theme: 'light' });
+    expect((await db.getSettings()).corsProxySecret).toBe('my-secret');
+
+    // Explicitly clearing corsProxySecret while unlocked must actually drop it.
+    await db.saveSettings({ corsProxyUrl: '', corsProxySecret: '' });
+    const rawSettings = await readRawRecord(storage, 'app_settings');
+    expect(rawSettings.secrets?.corsProxySecret).toBeUndefined();
+    expect((await db.getSettings()).corsProxySecret).toBe('');
+  });
+
+  it('sanitizes unexpected fields when importing a backup', async () => {
+    const { db } = await boot();
+    const maliciousBackup = JSON.stringify({
+      accounts: [
+        {
+          id: 'acc_import',
+          alias: 'Safe',
+          accountName: 'safeuser',
+          steamid: '76561198000000009',
+          sharedSecret: 'c2hhYXJlc2VjcmV0',
+          identitySecret: 'aWRlbnRpdHlzZWNyZXQ=',
+          v: 2,
+          secrets: { injected: { iv: 'x', data: 'y' } },
+          unexpectedField: 'evil'
+        }
+      ]
+    });
+
+    const res = await db.importFullBackup(maliciousBackup);
+    expect(res.accountsImported).toBe(1);
+    const imported = (await db.getAccountWithSecrets('acc_import')) as any;
+    expect(imported.sharedSecret).toBe('c2hhYXJlc2VjcmV0');
+    expect(imported.unexpectedField).toBeUndefined();
+    expect(imported.secrets).toBeUndefined();
+  });
 });
 
 /** Reads a record straight from IndexedDB, bypassing the storage layer. */

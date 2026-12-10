@@ -24,7 +24,13 @@ let scriptUrlPolicy: any = null;
 try {
   if (trustedTypesApi?.createPolicy) {
     scriptUrlPolicy = trustedTypesApi.createPolicy('steamguard-url', {
-      createScriptURL: (url: string) => url
+      createScriptURL: (url: string) => {
+        const expectedSwUrl = new URL('sw.js', document.baseURI).href;
+        if (url !== expectedSwUrl) {
+          throw new TypeError(`Blocked untrusted script URL: ${url}`);
+        }
+        return url;
+      }
     });
   }
 } catch {

@@ -17,17 +17,17 @@
     "icons": "node scripts/generate-icons.mjs"
   },
   "dependencies": {
+    "@noble/hashes": "^2.5.0",
     "@simplewebauthn/browser": "^13.2.2",
-    "axios": "^1.19.0",
     "clsx": "^2.1.1",
-    "hash-wasm": "^4.12.0",
-    "i18next": "^26.3.4",
-    "i18next-browser-languagedetector": "^8.0.3",
+    "hash-wasm": "^4.13.0",
+    "i18next": "^27.2.11",
+    "i18next-browser-languagedetector": "^8.3.1",
     "lucide-react": "^0.484.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-i18next": "^15.4.1",
-    "react-router-dom": "^7.18.2"
+    "react-i18next": "^18.0.3",
+    "react-router-dom": "^7.18.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.22.0",
@@ -57,7 +57,9 @@
     "tinypool": "^2.2.0",
     "braces": "^3.0.3",
     "postcss-selector-parser": "^6.1.5",
-    "minimatch": "^11.0.4"
+    "minimatch": "^11.0.8",
+    "cross-spawn": "^7.1.1",
+    "ws": "^8.23.0"
   },
   "pnpm": {
     "overrides": {
@@ -65,7 +67,9 @@
       "tinypool": "^2.2.0",
       "braces": "^3.0.3",
       "postcss-selector-parser": "^6.1.5",
-      "minimatch": "^11.0.4"
+      "minimatch": "^11.0.8",
+      "cross-spawn": "^7.1.1",
+      "ws": "^8.23.0"
     }
   }
 }

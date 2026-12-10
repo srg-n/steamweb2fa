@@ -35,6 +35,7 @@ import {
   disableVault,
   enableVault,
   getVaultConfig,
+  getVaultCryptoSummary,
   getVaultStatus,
   hasPasskey,
   hasPassphrase,
@@ -85,6 +86,7 @@ export function SettingsPage() {
   const vaultEnabled = vaultStatus !== 'disabled';
   const passkeySet = hasPasskey();
   const passphraseSet = hasPassphrase();
+  const vaultCryptoSummary = getVaultCryptoSummary();
 
   useEffect(() => {
     const current = getVaultConfig()?.autoLockSec;
@@ -384,15 +386,15 @@ export function SettingsPage() {
     });
   };
 
-  const handleDisableVault = () => {
+  const handleDisableVault = async () => {
+    const accepted = await confirm({
+      title: t('common.confirmTitle'),
+      message: t('vault.disableConfirm'),
+      tone: 'danger',
+      confirmLabel: t('vault.disable')
+    });
+    if (!accepted) return;
     return runVault(async () => {
-      const accepted = await confirm({
-        title: t('common.confirmTitle'),
-        message: t('vault.disableConfirm'),
-        tone: 'danger',
-        confirmLabel: t('vault.disable')
-      });
-      if (!accepted) return;
       // Records must be rewritten in plain text before the key is discarded.
       await db.migrateToPlaintext();
       await disableVault();
@@ -417,16 +419,16 @@ export function SettingsPage() {
     }, 'vault.passphraseChanged');
   };
 
-  const handleRemovePassphrase = () => {
+  const handleRemovePassphrase = async () => {
     const current = currentPassphraseRef.current?.value ?? '';
+    const accepted = await confirm({
+      title: t('common.confirmTitle'),
+      message: t('vault.removePassphraseConfirm'),
+      tone: 'danger',
+      confirmLabel: t('vault.removePassphrase')
+    });
+    if (!accepted) return;
     return runVault(async () => {
-      const accepted = await confirm({
-        title: t('common.confirmTitle'),
-        message: t('vault.removePassphraseConfirm'),
-        tone: 'danger',
-        confirmLabel: t('vault.removePassphrase')
-      });
-      if (!accepted) return;
       await removePassphrase(current);
       if (currentPassphraseRef.current) currentPassphraseRef.current.value = '';
     }, 'vault.passphraseRemoved');
@@ -800,6 +802,19 @@ export function SettingsPage() {
           {passphraseSet && (
             <span className="inline-flex items-center gap-1 rounded-full border border-base-200 px-2.5 py-1 text-base-500">
               {t('vault.methodPassphrase')}
+            </span>
+          )}
+          {vaultCryptoSummary && (
+            <span
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 ${
+                vaultCryptoSummary.isHardenedV3
+                  ? 'border-accent-500/30 bg-accent-500/10 text-accent-500 dark:text-[#00d2ff]'
+                  : 'border-amber-500/30 bg-amber-500/10 text-amber-500'
+              }`}
+            >
+              {vaultCryptoSummary.isHardenedV3
+                ? t('vault.cryptoV3Badge')
+                : t('vault.cryptoV2PendingBadge')}
             </span>
           )}
         </div>

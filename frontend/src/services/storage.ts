@@ -186,10 +186,6 @@ class ClientDatabase {
         this.purgeLegacyPlaintext();
         resolve(request.result);
       };
-      request.onsuccess = () => {
-        this.purgeLegacyPlaintext();
-        resolve(request.result);
-      };
       request.onerror = () => {
         // The legacy copies are plain text on disk regardless of whether the
         // database opens, so they must go even when the vault is unreachable.
@@ -607,6 +603,11 @@ class ClientDatabase {
       const record: Record<string, unknown> = { key: 'app_settings', value: plain };
 
       const existing = await this.rawSettingsRecord();
+      const explicitlyClearedSecret =
+        'corsProxySecret' in settings &&
+        !settings.corsProxySecret &&
+        (!vaultActive() || isVaultUnlocked());
+
       if (corsProxySecret) {
         if (vaultActive()) {
           // Refuses to downgrade to plain text if the vault happens to be shut.
@@ -618,12 +619,11 @@ class ClientDatabase {
           // Vault disabled: the secret still never leaves IndexedDB.
           record.value = { ...plain, corsProxySecret };
         }
-      } else if (existing?.secrets?.corsProxySecret) {
-        // While the vault is locked, getSettings cannot hand us the secret, so
-        // it arrives here as undefined. Rewriting the record from scratch would
-        // then permanently drop the encrypted envelope — the user would only
-        // notice later, when every proxied Steam call starts failing with 401.
-        // Carry the untouched envelope forward instead.
+      } else if (existing?.secrets?.corsProxySecret && !explicitlyClearedSecret) {
+        // While the vault is locked (or when another setting was updated
+        // without touching corsProxySecret), carry the untouched envelope
+        // forward. When the vault is unlocked and the user explicitly clears
+        // corsProxySecret (e.g. clicking Reset), drop the envelope.
         record.secrets = { corsProxySecret: existing.secrets.corsProxySecret };
       }
 
@@ -668,6 +668,12 @@ class ClientDatabase {
       });
     } catch (err) {
       notifyStorageUnavailable(err);
+      // When IndexedDB is supported on this browser but reading failed
+      // (blocked/corrupt/error), re-throw so the vault fails closed
+      // (`unavailable`) instead of looking disabled.
+      if (typeof indexedDB !== 'undefined') {
+        throw err;
+      }
       return null;
     }
   }
@@ -825,27 +831,44 @@ class ClientDatabase {
       throw new Error('Invalid backup file format.');
     }
 
+    let importedCount = 0;
     for (const acc of data.accounts) {
-      if (acc.sharedSecret && acc.accountName) {
-        await this.saveAccount(acc);
+      if (acc && typeof acc === 'object' && typeof acc.sharedSecret === 'string' && typeof acc.accountName === 'string') {
+        const sanitized = sanitizeImportedAccount(acc);
+        await this.saveAccount(sanitized);
+        importedCount++;
       }
     }
 
     if (Array.isArray(data.folders)) {
-      for (const f of data.folders) await this.saveFolder(f);
+      for (const f of data.folders) {
+        if (f && typeof f.id === 'string' && typeof f.name === 'string') {
+          await this.saveFolder({ id: f.id, name: f.name });
+        }
+      }
     }
     if (Array.isArray(data.tags)) {
-      for (const t of data.tags) await this.saveTag(t);
+      for (const t of data.tags) {
+        if (t && typeof t.id === 'string' && typeof t.name === 'string') {
+          await this.saveTag({ id: t.id, name: t.name, color: typeof t.color === 'string' ? t.color : undefined });
+        }
+      }
     }
-    if (data.settings) {
+    if (data.settings && typeof data.settings === 'object') {
+      const s = data.settings;
       await this.saveSettings({
-        ...data.settings,
-        corsProxyUrl: data.settings.corsProxyUrl ?? '',
-        corsProxySecret: data.settings.corsProxySecret ?? ''
+        ...(s.theme === 'light' || s.theme === 'dark' || s.theme === 'system' ? { theme: s.theme } : {}),
+        ...(s.language === 'en' || s.language === 'ru' || s.language === 'tr' ? { language: s.language } : {}),
+        ...(typeof s.timeOffsetSec === 'number' ? { timeOffsetSec: s.timeOffsetSec } : {}),
+        ...(typeof s.autoRefreshTradesSec === 'number' ? { autoRefreshTradesSec: s.autoRefreshTradesSec } : {}),
+        ...(typeof s.vibrateOnCopy === 'boolean' ? { vibrateOnCopy: s.vibrateOnCopy } : {}),
+        ...(typeof s.compactView === 'boolean' ? { compactView: s.compactView } : {}),
+        corsProxyUrl: typeof s.corsProxyUrl === 'string' ? s.corsProxyUrl : '',
+        corsProxySecret: typeof s.corsProxySecret === 'string' ? s.corsProxySecret : ''
       });
     }
 
-    return { accountsImported: data.accounts.length };
+    return { accountsImported: importedCount };
   }
 }
 
@@ -1006,6 +1029,41 @@ function toSummary(record: StoredAccount): AccountSummary {
   }
 
   return summary;
+}
+
+function sanitizeImportedAccount(raw: Record<string, any>): StoredAccount {
+  const now = new Date().toISOString();
+  const rawSession = raw.session && typeof raw.session === 'object' ? raw.session : undefined;
+  const session: StoredAccount['session'] = rawSession
+    ? {
+        ...(typeof rawSession.steamLoginSecure === 'string' ? { steamLoginSecure: rawSession.steamLoginSecure } : {}),
+        ...(typeof rawSession.sessionid === 'string' ? { sessionid: rawSession.sessionid } : {}),
+        ...(typeof rawSession.oauthToken === 'string' ? { oauthToken: rawSession.oauthToken } : {}),
+        ...(typeof rawSession.refreshToken === 'string' ? { refreshToken: rawSession.refreshToken } : {})
+      }
+    : undefined;
+
+  return {
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id : 'acc_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8),
+    alias: typeof raw.alias === 'string' && raw.alias.trim() ? raw.alias : raw.accountName,
+    accountName: raw.accountName,
+    steamid: typeof raw.steamid === 'string' ? raw.steamid : '',
+    sharedSecret: raw.sharedSecret,
+    identitySecret: typeof raw.identitySecret === 'string' ? raw.identitySecret : '',
+    ...(typeof raw.revocationCode === 'string' ? { revocationCode: raw.revocationCode } : {}),
+    ...(session && Object.keys(session).length > 0 ? { session } : {}),
+    ...(typeof raw.autoConfirmTrades === 'boolean' ? { autoConfirmTrades: raw.autoConfirmTrades } : {}),
+    ...(raw.autoConfirmTradeMode === 'all' || raw.autoConfirmTradeMode === 'incoming_only'
+      ? { autoConfirmTradeMode: raw.autoConfirmTradeMode }
+      : {}),
+    ...(typeof raw.autoConfirmLogins === 'boolean' ? { autoConfirmLogins: raw.autoConfirmLogins } : {}),
+    ...(typeof raw.autoConfirmDelaySec === 'number' ? { autoConfirmDelaySec: raw.autoConfirmDelaySec } : {}),
+    ...(typeof raw.folderId === 'string' || raw.folderId === null ? { folderId: raw.folderId } : {}),
+    ...(Array.isArray(raw.tags) ? { tags: raw.tags.filter((t: unknown): t is string => typeof t === 'string') } : {}),
+    ...(typeof raw.pinned === 'boolean' ? { pinned: raw.pinned } : {}),
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : now,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : now
+  };
 }
 
 function vaultActive(): boolean {

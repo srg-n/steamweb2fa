@@ -56,12 +56,11 @@ export function AccountDetailPage() {
   const [showRevocationCode, setShowRevocationCode] = useState(false);
   const [revocationCode, setRevocationCode] = useState('');
 
-  // Session fields are never prefilled: they stay encrypted so an injected
-  // script cannot read them out of the DOM. Empty means "leave unchanged".
-  const [steamLoginSecure, setSteamLoginSecure] = useState('');
-  const [sessionid, setSessionid] = useState('');
-  const [oauthToken, setOauthToken] = useState('');
-  const [refreshToken, setRefreshToken] = useState('');
+  // Session fields are never prefilled and stay uncontrolled (refs only) so
+  // typed/pasted cookies or tokens never enter React state or DOM value attributes.
+  const steamLoginSecureRef = useRef<HTMLInputElement>(null);
+  const sessionidRef = useRef<HTMLInputElement>(null);
+  const oauthTokenRef = useRef<HTMLInputElement>(null);
 
   // Automated Steam Login via Worker
   // Parola state'e alınmıyor; yalnızca input DOM düğümünde yaşıyor.
@@ -93,11 +92,10 @@ export function AccountDetailPage() {
     setSelectedTagNames(acc.tags || []);
     setTimeOffset(setRes.timeOffsetSec || 0);
 
-    // Session values stay in the vault; only the "is it set?" hint is shown.
-    setSteamLoginSecure('');
-    setSessionid('');
-    setOauthToken('');
-    setRefreshToken('');
+    // Session values stay in the vault; clear any uncontrolled inputs.
+    if (steamLoginSecureRef.current) steamLoginSecureRef.current.value = '';
+    if (sessionidRef.current) sessionidRef.current.value = '';
+    if (oauthTokenRef.current) oauthTokenRef.current.value = '';
     setShowRevocationCode(false);
     setRevocationCode('');
   }, [accountId, navigate]);
@@ -177,10 +175,12 @@ export function AccountDetailPage() {
       // Only the fields the user actually typed are sent; the untouched ones
       // stay encrypted in the vault.
       const patch: Partial<NonNullable<StoredAccount['session']>> = {};
-      if (steamLoginSecure.trim()) patch.steamLoginSecure = steamLoginSecure.trim();
-      if (sessionid.trim()) patch.sessionid = sessionid.trim();
-      if (oauthToken.trim()) patch.oauthToken = oauthToken.trim();
-      if (refreshToken.trim()) patch.refreshToken = refreshToken.trim();
+      const nextLoginSecure = steamLoginSecureRef.current?.value.trim() ?? '';
+      const nextSessionId = sessionidRef.current?.value.trim() ?? '';
+      const nextOauthToken = oauthTokenRef.current?.value.trim() ?? '';
+      if (nextLoginSecure) patch.steamLoginSecure = nextLoginSecure;
+      if (nextSessionId) patch.sessionid = nextSessionId;
+      if (nextOauthToken) patch.oauthToken = nextOauthToken;
       if (Object.keys(patch).length > 0) {
         await accountApi.updateSession(account.id, patch);
       }
@@ -548,10 +548,10 @@ export function AccountDetailPage() {
               <label className="text-xs font-medium text-base-500 mb-1 block">
                 {t('accountDetail.steamLoginSecure')}
               </label>
-              <Input
+              <SecretInput
+                ref={steamLoginSecureRef}
                 placeholder={t('accountDetail.steamLoginSecurePlaceholder')}
-                value={steamLoginSecure}
-                onChange={(e) => setSteamLoginSecure(e.target.value)}
+                autoComplete="off"
               />
             </div>
 
@@ -560,10 +560,10 @@ export function AccountDetailPage() {
                 <label className="text-xs font-medium text-base-500 mb-1 block">
                   {t('accountDetail.sessionId')}
                 </label>
-                <Input
+                <SecretInput
+                  ref={sessionidRef}
                   placeholder={t('accountDetail.sessionIdPlaceholder')}
-                  value={sessionid}
-                  onChange={(e) => setSessionid(e.target.value)}
+                  autoComplete="off"
                 />
               </div>
 
@@ -571,14 +571,13 @@ export function AccountDetailPage() {
                 <label className="text-xs font-medium text-base-500 mb-1 block">
                   {t('accountDetail.oauthToken')}
                 </label>
-                <Input
+                <SecretInput
+                  ref={oauthTokenRef}
                   placeholder={
                     account.secretFields.includes('session.oauthToken')
                       ? t('accountDetail.oauthTokenStored')
                       : t('accountDetail.oauthTokenPlaceholder')
                   }
-                  value={oauthToken}
-                  onChange={(e) => setOauthToken(e.target.value)}
                   autoComplete="off"
                 />
               </div>
