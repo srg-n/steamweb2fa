@@ -44,6 +44,8 @@ import {
   onVaultChange,
   removePassphrase,
   setAutoLock,
+  upgradePasskeyToV3,
+  upgradePassphraseToV3,
   type VaultStatus
 } from '../services/vault';
 
@@ -64,6 +66,7 @@ export function SettingsPage() {
 
   // Vault state
   const [vaultStatus, setVaultStatus] = useState<VaultStatus>(() => getVaultStatus());
+  const [, setVaultRevision] = useState(0);
   const [vaultBusy, setVaultBusy] = useState(false);
   const prfSupport = useMemo(() => ({
     webauthn: typeof window !== 'undefined' && typeof window.PublicKeyCredential !== 'undefined',
@@ -81,6 +84,7 @@ export function SettingsPage() {
   const passphraseRef = useRef<HTMLInputElement>(null);
   const currentPassphraseRef = useRef<HTMLInputElement>(null);
   const nextPassphraseRef = useRef<HTMLInputElement>(null);
+  const upgradePassphraseRef = useRef<HTMLInputElement>(null);
   const [autoLockSec, setAutoLockSec] = useState<number>(() => getVaultConfig()?.autoLockSec ?? 300);
 
   const vaultEnabled = vaultStatus !== 'disabled';
@@ -101,7 +105,16 @@ export function SettingsPage() {
     });
   }, []);
 
-  useEffect(() => onVaultChange(setVaultStatus), []);
+  useEffect(
+    () =>
+      onVaultChange((nextStatus) => {
+        setVaultStatus(nextStatus);
+        // Bump revision so config updates (e.g. v2 -> v3 upgrade while
+        // already unlocked) always re-render the crypto badge immediately.
+        setVaultRevision((n) => n + 1);
+      }),
+    []
+  );
 
   const passkeyPossible = !prfUnavailable && prfSupport.webauthn;
 
@@ -432,6 +445,21 @@ export function SettingsPage() {
       await removePassphrase(current);
       if (currentPassphraseRef.current) currentPassphraseRef.current.value = '';
     }, 'vault.passphraseRemoved');
+  };
+
+  const handleUpgradePassphraseV3 = () => {
+    const current = upgradePassphraseRef.current?.value ?? '';
+    if (!current) return undefined;
+    return runVault(async () => {
+      await upgradePassphraseToV3(current);
+      if (upgradePassphraseRef.current) upgradePassphraseRef.current.value = '';
+    }, 'vault.upgradedV3');
+  };
+
+  const handleUpgradePasskeyV3 = () => {
+    return runVault(async () => {
+      await upgradePasskeyToV3();
+    }, 'vault.upgradedV3');
   };
 
   const handleAutoLockChange = async (sec: number) => {
@@ -923,6 +951,45 @@ export function SettingsPage() {
                 {t('vault.disable')}
               </Button>
             </div>
+
+            {vaultCryptoSummary?.hasLegacyMethod && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 space-y-2.5 text-xs">
+                <p className="text-amber-300 font-medium leading-relaxed">
+                  {t('vault.upgradeV3Desc')}
+                </p>
+                {vaultCryptoSummary.legacyPassphrase && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SecretInput
+                      ref={upgradePassphraseRef}
+                      autoComplete="current-password"
+                      className="max-w-[220px]"
+                      placeholder={t('vault.currentPassphrase')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleUpgradePassphraseV3();
+                      }}
+                    />
+                    <Button
+                      variant="primary"
+                      className="gap-1.5 text-xs h-9 px-4"
+                      disabled={vaultBusy}
+                      onClick={handleUpgradePassphraseV3}
+                    >
+                      {t('vault.upgradePassphraseBtn')}
+                    </Button>
+                  </div>
+                )}
+                {vaultCryptoSummary.legacyPrf && (
+                  <Button
+                    variant="primary"
+                    className="gap-1.5 text-xs h-9 px-4"
+                    disabled={vaultBusy}
+                    onClick={handleUpgradePasskeyV3}
+                  >
+                    {t('vault.upgradePasskeyBtn')}
+                  </Button>
+                )}
+              </div>
+            )}
 
             {!passphraseSet && (
               <div className="space-y-2">

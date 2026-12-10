@@ -374,8 +374,18 @@ describe('vault state machine', () => {
     await vault.loadVaultConfig();
     expect(vault.getVaultCryptoSummary()?.isHardenedV3).toBe(false);
 
-    await vault.unlockWithPassphrase(PASSPHRASE);
+    // Ensure v3 upgrade finishes BEFORE 'unlocked' is emitted to UI subscribers.
+    let v3OnFirstUnlockEmit = false;
+    const off = vault.onVaultChange((status) => {
+      if (status === 'unlocked') {
+        v3OnFirstUnlockEmit = Boolean(vault.getVaultCryptoSummary()?.isHardenedV3);
+      }
+    });
 
+    await vault.unlockWithPassphrase(PASSPHRASE);
+    off();
+
+    expect(v3OnFirstUnlockEmit).toBe(true);
     expect(persistence.store.value.version).toBe(3);
     expect(persistence.store.value.passphrase.v).toBe(3);
     expect(persistence.store.value.passphrase.kdf).not.toBe('pbkdf2-sha256');
@@ -452,5 +462,70 @@ describe('vault state machine', () => {
     expect(vault.getVaultStatus()).toBe('unavailable');
     expect(vault.isVaultConfigLoaded()).toBe(true);
     expect(() => vault.requireVaultKey()).toThrow(vault.VaultLockedError);
+  });
+
+  it('upgrades the remaining legacy method in-place when both passkey and passphrase exist', async () => {
+    const { createDataKey, encryptField } = await import('./vaultCrypto');
+    const { uint8ArrayToBase64 } = await import('./steamCrypto');
+    const { key, raw } = await createDataKey();
+
+    // Build a v2 vault with BOTH raw-PRF and PBKDF2-SHA-256
+    const legacyPrfKey = await crypto.subtle.importKey(
+      'raw',
+      prfMock.secret as BufferSource,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+    const pwSalt = crypto.getRandomValues(new Uint8Array(16));
+    const pwMaterial = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(PASSPHRASE),
+      'PBKDF2',
+      false,
+      ['deriveKey']
+    );
+    const legacyPwKey = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: pwSalt as BufferSource, iterations: 600_000, hash: 'SHA-256' },
+      pwMaterial,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+
+    const persistence = createFakePersistence();
+    persistence.store.value = {
+      version: 2,
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      autoLockSec: 300,
+      check: await encryptField(key, 'vault', 'check', 'steamguard-vault-ok'),
+      prf: {
+        credential: { credentialId: 'cred_1' },
+        salt: uint8ArrayToBase64(crypto.getRandomValues(new Uint8Array(32))),
+        blob: await encryptField(legacyPrfKey, 'vault', 'dek-prf', uint8ArrayToBase64(raw))
+      },
+      passphrase: {
+        kdf: 'pbkdf2-sha256',
+        salt: uint8ArrayToBase64(pwSalt),
+        iterations: 600_000,
+        blob: await encryptField(legacyPwKey, 'vault', 'dek', uint8ArrayToBase64(raw))
+      }
+    };
+
+    const { vault } = await loadVault(persistence);
+    await vault.loadVaultConfig();
+
+    // Unlock via passkey -> PRF becomes v3, passphrase is still legacy v2
+    await vault.unlockWithPasskey();
+    expect(vault.getVaultCryptoSummary()?.legacyPrf).toBe(false);
+    expect(vault.getVaultCryptoSummary()?.legacyPassphrase).toBe(true);
+    expect(vault.getVaultCryptoSummary()?.isHardenedV3).toBe(false);
+
+    // Upgrade the remaining passphrase in-place without locking
+    await vault.upgradePassphraseToV3(PASSPHRASE);
+    expect(vault.getVaultCryptoSummary()?.legacyPassphrase).toBe(false);
+    expect(vault.getVaultCryptoSummary()?.isHardenedV3).toBe(true);
+    expect(persistence.store.value.version).toBe(3);
   });
 });

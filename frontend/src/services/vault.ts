@@ -67,6 +67,8 @@ export interface VaultCryptoSummary {
   kdf: PassphraseKdfKind | null;
   prfHardened: boolean;
   hasLegacyMethod: boolean;
+  legacyPassphrase: boolean;
+  legacyPrf: boolean;
 }
 
 export const VAULT_CONFIG_KEY = 'vault_config';
@@ -158,15 +160,17 @@ export function getVaultConfig(): VaultConfig | null {
 
 export function getVaultCryptoSummary(): VaultCryptoSummary | null {
   if (!config?.enabled) return null;
-  const legacyPw = isLegacyPassphraseEnvelope(config.passphrase);
+  const legacyPassphrase = isLegacyPassphraseEnvelope(config.passphrase);
   const legacyPrf = isLegacyPrfEnvelope(config.prf);
-  const hasLegacyMethod = legacyPw || legacyPrf;
+  const hasLegacyMethod = legacyPassphrase || legacyPrf;
   return {
     version: config.version === 3 && !hasLegacyMethod ? 3 : 2,
     isHardenedV3: config.version === 3 && !hasLegacyMethod,
     kdf: config.passphrase?.kdf ?? null,
     prfHardened: Boolean(config.prf && !legacyPrf),
-    hasLegacyMethod
+    hasLegacyMethod,
+    legacyPassphrase,
+    legacyPrf
   };
 }
 
@@ -382,7 +386,7 @@ export async function disableVault(): Promise<void> {
 // Unlocking & transparent v2 -> v3 auto-upgrade
 // ---------------------------------------------------------------------------
 
-async function adoptKey(raw: Uint8Array): Promise<void> {
+async function verifyRawKey(raw: Uint8Array): Promise<CryptoKey> {
   const key = await importDataKey(raw);
   if (!config?.check) {
     throw new VaultLockedError('Vault metadata is incomplete.');
@@ -399,10 +403,7 @@ async function adoptKey(raw: Uint8Array): Promise<void> {
     throw new VaultLockedError('Unlocked with the wrong key.');
   }
 
-  dek = key;
-  unavailable = false;
-  emit();
-  touchVault();
+  return key;
 }
 
 function prfPayloadFromEntry(entry: VaultPrfEntry) {
@@ -420,9 +421,10 @@ export async function unlockWithPasskey(): Promise<void> {
   try {
     prfKey = await derivePrfKey(config.prf.credential, salt);
     raw = await unwrapWithPrfKey(prfKey, prfPayloadFromEntry(config.prf));
-    await adoptKey(raw);
+    const key = await verifyRawKey(raw);
 
-    // Transparently upgrade legacy v2 raw-PRF envelope to v3 (HKDF-SHA3-512).
+    // Upgrade legacy v2 raw-PRF envelope BEFORE emitting 'unlocked' so UI
+    // mounts straight into the upgraded v3 state without stale badges.
     if (config && config.prf && isLegacyPrfEnvelope(config.prf)) {
       const upgraded = await wrapWithPrfKey(prfKey, raw);
       config.prf = {
@@ -436,8 +438,12 @@ export async function unlockWithPasskey(): Promise<void> {
         config.version = 3;
       }
       await persistence?.save(config);
-      emit();
     }
+
+    dek = key;
+    unavailable = false;
+    emit();
+    touchVault();
   } catch (err) {
     throw asUnlockError(err);
   } finally {
@@ -453,20 +459,82 @@ export async function unlockWithPassphrase(passphrase: string): Promise<void> {
   let raw: Uint8Array | null = null;
   try {
     raw = await unwrapWithPassphrase(config.passphrase, passphrase);
-    await adoptKey(raw);
+    const key = await verifyRawKey(raw);
 
-    // Transparently upgrade legacy v2 (pbkdf2-sha256 / 19 MiB argon2id) to v3.
+    // Upgrade legacy v2 (pbkdf2-sha256 / 19 MiB argon2id) BEFORE emitting
+    // 'unlocked' so the UI immediately reflects v3 without needing a reload.
     if (config && isLegacyPassphraseEnvelope(config.passphrase)) {
       config.passphrase = await wrapWithPassphrase(raw, passphrase);
       if (!isLegacyPrfEnvelope(config.prf)) {
         config.version = 3;
       }
       await persistence?.save(config);
-      emit();
     }
+
+    dek = key;
+    unavailable = false;
+    emit();
+    touchVault();
   } catch (err) {
     throw asUnlockError(err);
   } finally {
+    wipeBytes(raw);
+  }
+}
+
+/**
+ * Upgrades a legacy v2 passphrase envelope to v3 in-place while the vault is
+ * already open (useful when the user unlocked via passkey).
+ */
+export async function upgradePassphraseToV3(currentPassphrase: string): Promise<void> {
+  if (!config?.passphrase || !dek) throw new VaultLockedError();
+  let raw: Uint8Array | null = null;
+  try {
+    raw = await unwrapWithPassphrase(config.passphrase, currentPassphrase);
+    await verifyRawKey(raw);
+    config.passphrase = await wrapWithPassphrase(raw, currentPassphrase);
+    if (!isLegacyPrfEnvelope(config.prf)) {
+      config.version = 3;
+    }
+    await persistence?.save(config);
+    emit();
+  } catch (err) {
+    throw asUnlockError(err);
+  } finally {
+    wipeBytes(raw);
+  }
+}
+
+/**
+ * Upgrades a legacy v2 raw-PRF envelope to v3 in-place while the vault is
+ * already open (useful when the user unlocked via passphrase).
+ */
+export async function upgradePasskeyToV3(): Promise<void> {
+  if (!config?.prf || !dek) throw new VaultLockedError();
+  const salt = base64ToUint8Array(config.prf.salt);
+  let prfKey: Uint8Array | null = null;
+  let raw: Uint8Array | null = null;
+  try {
+    prfKey = await derivePrfKey(config.prf.credential, salt);
+    raw = await unwrapWithPrfKey(prfKey, prfPayloadFromEntry(config.prf));
+    await verifyRawKey(raw);
+    const upgraded = await wrapWithPrfKey(prfKey, raw);
+    config.prf = {
+      credential: config.prf.credential,
+      salt: config.prf.salt,
+      v: upgraded.v,
+      hkdfSalt: upgraded.hkdfSalt,
+      blob: upgraded.blob
+    };
+    if (!isLegacyPassphraseEnvelope(config.passphrase)) {
+      config.version = 3;
+    }
+    await persistence?.save(config);
+    emit();
+  } catch (err) {
+    throw asUnlockError(err);
+  } finally {
+    wipeBytes(prfKey);
     wipeBytes(raw);
   }
 }
