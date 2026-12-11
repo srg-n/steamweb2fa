@@ -716,7 +716,6 @@ class ClientDatabase {
   }
 
   private async runVaultMigration(): Promise<{ migrated: number }> {
-
     const rows = await this.readAllAccounts();
 
     let migrated = 0;
@@ -727,13 +726,36 @@ class ClientDatabase {
     }
 
     // The proxy secret of a pre-vault settings record.
-    const settings = await this.readSettingsRecord(await this.rawSettingsRecord());
-    if (settings.corsProxySecret) {
-      await this.saveSettings({ corsProxySecret: settings.corsProxySecret });
+    const rawSettings = await this.rawSettingsRecord();
+    if (rawSettings?.value?.corsProxySecret) {
+      await this.saveSettings({ corsProxySecret: rawSettings.value.corsProxySecret });
       migrated++;
+    } else if (rawSettings?.secrets?.corsProxySecret) {
+      // Verify the encrypted proxy secret belongs to the current DEK.
+      // Older builds left corsProxySecret encrypted when disabling the vault,
+      // which caused an OperationError on every unlock after re-enabling.
+      try {
+        await this.readSettingsRecord(rawSettings);
+      } catch (err) {
+        if (err instanceof VaultLockedError) throw err;
+        console.warn(
+          '[SteamGuard] Dropping undecryptable proxy secret from an older vault key. Re-enter it in Settings if needed.'
+        );
+        await this.writePlainSettingsRecord({ ...DEFAULT_SETTINGS, ...rawSettings.value });
+      }
     }
 
     return { migrated };
+  }
+
+  private async writePlainSettingsRecord(settings: AppSettings): Promise<void> {
+    const record: Record<string, unknown> = { key: 'app_settings', value: settings };
+    const store = await this.getStore('settings', 'readwrite');
+    await new Promise<void>((resolve, reject) => {
+      const req = store.put(record);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
   }
 
   private async rawSettingsRecord(): Promise<any> {
@@ -767,9 +789,20 @@ class ClientDatabase {
       migrated++;
     }
 
-    const settings = await this.readSettingsRecord(await this.rawSettingsRecord());
-    if (settings.corsProxySecret) {
-      await this.saveSettings({ corsProxySecret: settings.corsProxySecret });
+    const rawSettings = await this.rawSettingsRecord();
+    if (rawSettings?.secrets?.corsProxySecret) {
+      // Must write directly without `saveSettings()`, because the vault is still
+      // active until `disableVault()` runs right after this migration.
+      let decryptedSettings: AppSettings;
+      try {
+        decryptedSettings = await this.readSettingsRecord(rawSettings);
+      } catch (err) {
+        if (err instanceof VaultLockedError) throw err;
+        // Orphaned secret from an even earlier vault key: preserve all other settings.
+        decryptedSettings = { ...DEFAULT_SETTINGS, ...(rawSettings.value ?? {}) };
+        delete decryptedSettings.corsProxySecret;
+      }
+      await this.writePlainSettingsRecord(decryptedSettings);
       migrated++;
     }
 

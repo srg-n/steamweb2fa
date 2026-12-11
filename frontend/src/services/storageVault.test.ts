@@ -283,6 +283,42 @@ describe('storage: encrypted records', () => {
     expect(imported.unexpectedField).toBeUndefined();
     expect(imported.secrets).toBeUndefined();
   });
+
+  it('writes corsProxySecret back in plaintext on disable so re-enabling the vault does not throw OperationError', async () => {
+    const { db, vault, storage } = await boot();
+    await vault.enableVault({ usePasskey: false, usePassphrase: true, passphrase: PASSPHRASE });
+    await db.saveSettings({ corsProxyUrl: 'https://proxy.dev', corsProxySecret: 'my-secret-123' });
+
+    // Disable vault: migrateToPlaintext runs while vault is still active.
+    await db.migrateToPlaintext();
+    await vault.disableVault();
+
+    const plainRaw = await readRawRecord(storage, 'app_settings');
+    expect(plainRaw.value.corsProxySecret).toBe('my-secret-123');
+    expect(plainRaw.secrets).toBeUndefined();
+
+    // Re-enable vault with a brand new DEK and migrate again.
+    await vault.enableVault({ usePasskey: false, usePassphrase: true, passphrase: PASSPHRASE });
+    await expect(db.migrateToVault()).resolves.toEqual({ migrated: 1 });
+    expect((await db.getSettings()).corsProxySecret).toBe('my-secret-123');
+  });
+
+  it('recovers cleanly from an orphaned corsProxySecret encrypted with a discarded vault key', async () => {
+    const { db, vault, storage } = await boot();
+    await vault.enableVault({ usePasskey: false, usePassphrase: true, passphrase: PASSPHRASE });
+    await db.saveSettings({ corsProxyUrl: 'https://proxy.dev', corsProxySecret: 'stale-secret' });
+
+    // Simulate the old disable bug: drop vault_config without migrating app_settings back to plaintext.
+    await vault.disableVault();
+
+    // Re-enable vault with a new DEK. migrateToVault must self-heal instead of throwing OperationError.
+    await vault.enableVault({ usePasskey: false, usePassphrase: true, passphrase: PASSPHRASE });
+    await expect(db.migrateToVault()).resolves.toEqual({ migrated: 0 });
+
+    const repairedRaw = await readRawRecord(storage, 'app_settings');
+    expect(repairedRaw.secrets).toBeUndefined();
+    expect(repairedRaw.value.corsProxyUrl).toBe('https://proxy.dev');
+  });
 });
 
 /** Reads a record straight from IndexedDB, bypassing the storage layer. */

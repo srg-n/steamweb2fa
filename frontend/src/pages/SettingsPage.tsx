@@ -29,6 +29,7 @@ import { detectPrfSupport } from '../services/prfVault';
 import { describeVaultError } from '../services/vaultErrors';
 import { useDialogs } from '../components/ui/ConfirmDialog';
 import {
+  addPasskey,
   addPassphrase,
   changePassphrase,
   clearPrfUnavailable,
@@ -77,7 +78,7 @@ export function SettingsPage() {
   }), []);
   const [prfUnavailable, setPrfUnavailable] = useState(() => isPrfKnownUnavailable());
   // Passkey is the primary method; the passphrase is the recovery path.
-  const [usePasskey, setUsePasskey] = useState(true);
+  const [usePasskey, setUsePasskey] = useState(() => !isPrfKnownUnavailable());
   const [usePassphrase, setUsePassphrase] = useState(true);
   // Parola alanları state'e alınmıyor; değer yalnızca input DOM düğümünde
   // yaşıyor, böylece outerHTML dökümlerine / hata raporlarına düşmüyor.
@@ -85,6 +86,7 @@ export function SettingsPage() {
   const currentPassphraseRef = useRef<HTMLInputElement>(null);
   const nextPassphraseRef = useRef<HTMLInputElement>(null);
   const upgradePassphraseRef = useRef<HTMLInputElement>(null);
+  const addPasskeyPassphraseRef = useRef<HTMLInputElement>(null);
   const [autoLockSec, setAutoLockSec] = useState<number>(() => getVaultConfig()?.autoLockSec ?? 300);
 
   const vaultEnabled = vaultStatus !== 'disabled';
@@ -378,16 +380,17 @@ export function SettingsPage() {
   };
 
   const handleEnableVault = () => {
-    const wantedPasskey = usePasskey;
+    const wantedPasskey = passkeyPossible && usePasskey;
     const phrase = passphraseRef.current?.value ?? '';
     return runVault(async () => {
       await enableVault({
-        usePasskey,
+        usePasskey: wantedPasskey,
         usePassphrase,
         passphrase: usePassphrase ? phrase : undefined
       });
       await db.migrateToVault();
       if (passphraseRef.current) passphraseRef.current.value = '';
+      setPrfUnavailable(isPrfKnownUnavailable());
       setAutoLockSec(getVaultConfig()?.autoLockSec ?? 300);
     }, () => {
       // The passkey may have been created yet still unable to derive keys.
@@ -460,6 +463,16 @@ export function SettingsPage() {
     return runVault(async () => {
       await upgradePasskeyToV3();
     }, 'vault.upgradedV3');
+  };
+
+  const handleAddPasskey = () => {
+    const current = addPasskeyPassphraseRef.current?.value ?? '';
+    if (passphraseSet && !current) return undefined;
+    return runVault(async () => {
+      await addPasskey(undefined, current || undefined);
+      if (addPasskeyPassphraseRef.current) addPasskeyPassphraseRef.current.value = '';
+      setPrfUnavailable(false);
+    }, 'vault.passkeyAdded');
   };
 
   const handleAutoLockChange = async (sec: number) => {
@@ -873,6 +886,7 @@ export function SettingsPage() {
                   onClick={() => {
                     clearPrfUnavailable();
                     setPrfUnavailable(false);
+                    setUsePasskey(true);
                   }}
                 >
                   {t('vault.passkeyRetry')}
@@ -988,6 +1002,33 @@ export function SettingsPage() {
                     {t('vault.upgradePasskeyBtn')}
                   </Button>
                 )}
+              </div>
+            )}
+
+            {!passkeySet && prfSupport.webauthn && (
+              <div className="space-y-2">
+                <p className="text-xs text-base-500">{t('vault.addPasskeyDesc')}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {passphraseSet && (
+                    <SecretInput
+                      ref={addPasskeyPassphraseRef}
+                      autoComplete="current-password"
+                      className="max-w-[220px]"
+                      placeholder={t('vault.currentPassphrase')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleAddPasskey();
+                      }}
+                    />
+                  )}
+                  <Button
+                    variant="primary"
+                    className="gap-1.5 text-xs h-9 px-4"
+                    disabled={vaultBusy}
+                    onClick={handleAddPasskey}
+                  >
+                    {t('vault.addPasskey')}
+                  </Button>
+                </div>
               </div>
             )}
 

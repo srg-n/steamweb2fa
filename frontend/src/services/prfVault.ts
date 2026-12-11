@@ -88,25 +88,27 @@ function supportedAlgorithms(): PublicKeyCredentialParameters[] {
 }
 
 /**
- * Reads what the browser itself reports. Two shapes exist in the wild:
- * `PublicKeyCredential.getClientCapabilities('public-key')` returns
- * `{ extensions: string[] }`, while `navigator.credentials.getClientCapabilities()`
- * returns `{ extension: { prf: boolean } }`. Both are checked so the UI can hide
- * the passkey option *before* the user triggers an authenticator prompt that
- * is bound to fail.
+ * Reads what the browser itself reports. WebAuthn Level 3 specifies
+ * `PublicKeyCredential.getClientCapabilities()` returning a dictionary with
+ * `'extension:prf': boolean`; older drafts returned `{ extensions: string[] }`
+ * or `{ extension: { prf: boolean } }`. All three shapes are checked so the UI
+ * can hide the passkey option *before* triggering a prompt bound to fail.
  */
 async function detectBrowserPrf(): Promise<boolean> {
   const anyPublicKeyCredential = PublicKeyCredential as unknown as {
-    getClientCapabilities?: (options: string) => Promise<{ extensions?: string[] }>;
+    getClientCapabilities?: (options?: string) => Promise<Record<string, unknown>>;
   };
 
-  try {
-    if (typeof anyPublicKeyCredential.getClientCapabilities === 'function') {
-      const caps = await anyPublicKeyCredential.getClientCapabilities('public-key');
-      if (Array.isArray(caps?.extensions)) return caps.extensions.includes('prf');
+  if (typeof anyPublicKeyCredential.getClientCapabilities === 'function') {
+    for (const args of [[], ['public-key']] as const) {
+      try {
+        const caps = await anyPublicKeyCredential.getClientCapabilities(...args);
+        if (typeof caps?.['extension:prf'] === 'boolean') return caps['extension:prf'];
+        if (Array.isArray(caps?.extensions)) return caps.extensions.includes('prf');
+      } catch {
+        // try next signature
+      }
     }
-  } catch {
-    // fall through to the other API
   }
 
   try {
@@ -115,7 +117,7 @@ async function detectBrowserPrf(): Promise<boolean> {
     };
     if (typeof creds?.getClientCapabilities === 'function') {
       const caps = await creds.getClientCapabilities();
-      if (caps?.extension?.prf === true) return true;
+      if (typeof caps?.extension?.prf === 'boolean') return caps.extension.prf;
     }
   } catch {
     // ignore
@@ -197,19 +199,11 @@ async function prfOutput(
 /**
  * Registers a passkey bound to this origin and returns its credential id.
  *
- * Registration-time PRF evaluation is the strongest signal that the
- * authenticator will also produce outputs during assertions, but it is not
- * universally supported, so success is only claimed when the authenticator
- * explicitly reports `prf.enabled`.
- */
-/**
- * Registers a passkey bound to this origin and returns its credential id.
- *
- * The vault key is requested **in the same prompt**: asking the authenticator
- * for a PRF output while creating the credential costs the user one
- * authentication, not two. Authenticators that only support PRF during an
- * assertion are skipped (the caller falls back to the recovery passphrase)
- * rather than prompting the user a second time.
+ * The vault key is requested in the same `create()` prompt first so authenticators
+ * supporting create-time PRF finish in a single prompt. Authenticators such as
+ * Windows Hello (TPM) and CTAP2.0/2.1 security keys report `prf.enabled` without
+ * returning `results.first` during creation; for those, we immediately evaluate
+ * the PRF output with a follow-up `get()` assertion.
  */
 export async function enrollPrfCredential(
   userName: string,
@@ -264,13 +258,23 @@ export async function enrollPrfCredential(
     throw new VaultError('cancelled', 'Passkey creation was cancelled.');
   }
 
+  const credentialId = bufferToBase64Url(credential.rawId);
   const extensions = credential.getClientExtensionResults() as {
     prf?: { enabled?: boolean; results?: { first?: ArrayBuffer } };
   };
 
+  let prfKey: Uint8Array | undefined = extensions.prf?.results?.first
+    ? new Uint8Array(extensions.prf.results.first)
+    : undefined;
+
+  if (!prfKey && salt && extensions.prf?.enabled !== false) {
+    const derived = await prfOutput(credentialId, salt);
+    if (derived) prfKey = derived;
+  }
+
   return {
-    credentialId: bufferToBase64Url(credential.rawId),
-    prfKey: extensions.prf?.results?.first ? new Uint8Array(extensions.prf.results.first) : undefined
+    credentialId,
+    prfKey
   };
 }
 

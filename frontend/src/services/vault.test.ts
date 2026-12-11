@@ -528,4 +528,40 @@ describe('vault state machine', () => {
     expect(vault.getVaultCryptoSummary()?.isHardenedV3).toBe(true);
     expect(persistence.store.value.version).toBe(3);
   });
+
+  it('does not permanently mark PRF unavailable when user cancels the passkey prompt', async () => {
+    const prfVault = await import('./prfVault');
+    const { VaultError } = await import('./vaultErrors');
+    vi.mocked(prfVault.enrollPrfCredential).mockRejectedValueOnce(
+      new VaultError('cancelled', 'Prompt dismissed')
+    );
+
+    const storageMap = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      }
+    });
+
+    const { vault } = await loadVault();
+    await vault.loadVaultConfig();
+    await vault.enableVault({
+      usePasskey: true,
+      usePassphrase: true,
+      passphrase: PASSPHRASE
+    });
+
+    expect(vault.hasPasskey()).toBe(false);
+    expect(vault.hasPassphrase()).toBe(true);
+    expect(vault.isPrfKnownUnavailable()).toBe(false);
+
+    // Adding a passkey later succeeds cleanly using the current passphrase.
+    await vault.addPasskey('SteamGuard user', PASSPHRASE);
+    expect(vault.hasPasskey()).toBe(true);
+    vi.unstubAllGlobals();
+  });
 });

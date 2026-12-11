@@ -327,6 +327,7 @@ export async function enableVault(options: EnableVaultOptions): Promise<VaultCon
               hkdfSalt: wrapped.hkdfSalt,
               blob: wrapped.blob
             };
+            clearPrfUnavailable();
           } finally {
             wipeBytes(credential.prfKey);
           }
@@ -343,7 +344,18 @@ export async function enableVault(options: EnableVaultOptions): Promise<VaultCon
         }
       } catch (err) {
         if (!options.usePassphrase) throw err;
-        markPrfUnavailable();
+        // Only mark the device as PRF-incapable on genuine capability errors;
+        // dismissing or timing out a Windows Hello prompt must not hide passkey
+        // setup permanently.
+        const isCapabilityError =
+          err instanceof VaultError &&
+          (err.code === 'prf_unsupported' ||
+            err.code === 'platform_authenticator_missing' ||
+            err.code === 'webauthn_missing' ||
+            err.code === 'no_key');
+        if (isCapabilityError) {
+          markPrfUnavailable();
+        }
         console.warn(
           '[SteamGuard] Passkey unusable for the vault; falling back to the recovery passphrase.',
           err
@@ -671,6 +683,7 @@ export async function addPasskey(userName?: string, currentPassphrase?: string):
   if (currentPassphrase && config.passphrase) {
     try {
       raw = await unwrapWithPassphrase(config.passphrase, currentPassphrase);
+      await verifyRawKey(raw);
     } catch (err) {
       throw asUnlockError(err);
     }
@@ -699,6 +712,7 @@ export async function addPasskey(userName?: string, currentPassphrase?: string):
         hkdfSalt: wrapped.hkdfSalt,
         blob: wrapped.blob
       };
+      clearPrfUnavailable();
       if (!isLegacyPassphraseEnvelope(config.passphrase)) {
         config.version = 3;
       }
