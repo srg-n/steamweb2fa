@@ -186,51 +186,55 @@ export function ConfirmationsPage() {
     const total = targets.length;
     setBatchProgress({ current: 0, total, percent: 0, successCount: 0 });
 
-    for (let i = 0; i < total; i++) {
-      if (abortBatchRef.current) break;
-      const item = targets[i];
-      let ok = false;
-      try {
-        ok = await steamApi.respond(item.accountId, item.id, item.nonce, accept);
-      } catch (err: any) {
-        if (err?.message?.includes('RATE_LIMITED') || err?.message?.includes('429')) {
-          // Pause batch for 3.5 seconds and retry once
-          await new Promise((r) => setTimeout(r, 3500));
-          try {
-            ok = await steamApi.respond(item.accountId, item.id, item.nonce, accept);
-          } catch {
-            // continue
+    try {
+      for (let i = 0; i < total; i++) {
+        if (abortBatchRef.current) break;
+        const item = targets[i];
+        let ok = false;
+        try {
+          ok = await steamApi.respond(item.accountId, item.id, item.nonce, accept);
+        } catch (err: any) {
+          if (err?.message?.includes('RATE_LIMITED') || err?.message?.includes('429')) {
+            // Pause batch for 3.5 seconds and retry once
+            await new Promise((r) => setTimeout(r, 3500));
+            try {
+              ok = await steamApi.respond(item.accountId, item.id, item.nonce, accept);
+            } catch {
+              // continue
+            }
           }
+        }
+
+        if (ok) {
+          successCount++;
+          setConfirmations((prev) => prev.filter((c) => c.id !== item.id));
+        }
+
+        const current = i + 1;
+        setBatchProgress({
+          current,
+          total,
+          percent: Math.round((current / total) * 100),
+          successCount
+        });
+
+        // Polite 500ms rate-limit delay between Steam confirmation requests
+        if (i < total - 1 && !abortBatchRef.current) {
+          await new Promise((r) => setTimeout(r, 500));
         }
       }
 
-      if (ok) {
-        successCount++;
-        setConfirmations((prev) => prev.filter((c) => c.id !== item.id));
-      }
-
-      const current = i + 1;
-      setBatchProgress({
-        current,
-        total,
-        percent: Math.round((current / total) * 100),
-        successCount
+      setBatchProgress(null);
+      await fetchConfirmations();
+      const action = accept ? t('confirmations.accepted') : t('confirmations.rejected');
+      setMessage({
+        text: t('confirmations.batchComplete', { count: successCount, total, action }),
+        type: 'success'
       });
-
-      // Polite 500ms rate-limit delay between Steam confirmation requests
-      if (i < total - 1 && !abortBatchRef.current) {
-        await new Promise((r) => setTimeout(r, 500));
-      }
+    } finally {
+      setBatchProgress(null);
+      setBatchBusy(false);
     }
-
-    setBatchBusy(false);
-    setBatchProgress(null);
-    await fetchConfirmations();
-    const action = accept ? t('confirmations.accepted') : t('confirmations.rejected');
-    setMessage({
-      text: t('confirmations.batchComplete', { count: successCount, total, action }),
-      type: 'success'
-    });
   };
 
   const autoConfirmableCount = useMemo(
@@ -243,11 +247,11 @@ export function ConfirmationsPage() {
   // depending on it would re-trigger auto-confirm continuously. The listed
   // state guards (batchBusy/loading/autoConfirmableCount) are what gate it.
   useEffect(() => {
-    if (autoConfirmEnabled && autoConfirmableCount > 0 && !batchBusy && !loading) {
+    if (autoConfirmEnabled && autoConfirmableCount > 0 && !batchBusy && !loading && !isRateLimited) {
       handleBatch(true, true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoConfirmEnabled, autoConfirmableCount, batchBusy, loading]);
+  }, [autoConfirmEnabled, autoConfirmableCount, batchBusy, loading, isRateLimited]);
 
   const missingSessionAccounts = useMemo(() => {
     return accounts.filter(
@@ -418,7 +422,10 @@ export function ConfirmationsPage() {
             <Button
               variant="danger"
               className="h-7 px-3 text-xs gap-1 bg-red-600/80 hover:bg-red-600 text-white"
-              onClick={() => { abortBatchRef.current = true; }}
+              onClick={() => {
+                abortBatchRef.current = true;
+                setAutoConfirmEnabled(false);
+              }}
             >
               <StopCircle size={14} />
               {t('common.cancel')}
@@ -545,6 +552,7 @@ export function ConfirmationsPage() {
                     {item.type === 'login' && <LogIn size={22} />}
                     {item.type === 'market' && <ShoppingBag size={22} />}
                     {item.type === 'trade' && <ArrowRightLeft size={22} />}
+                    {item.type === 'other' && <AlertCircle size={22} />}
                   </div>
 
                   <div className="min-w-0 space-y-1">

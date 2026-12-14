@@ -31,6 +31,33 @@ export interface ConfirmationItem {
   accountAlias: string;
 }
 
+/**
+ * Maps Steam's numeric `EConfirmationType` (from `/mobileconf/getlist`) and
+ * headline text to our normalized confirmation type.
+ *
+ * Steam EConfirmationType values:
+ *  - 2  : Trade
+ *  - 3  : MarketListing (Community Market sell listing)
+ *  - 12 : Market BuyOrder
+ *  - 5  : PhoneNumberChange (sensitive account change -> 'other')
+ *  - 6  : AccountRecovery (sensitive account change -> 'other')
+ *  - 9  : WebAPIKey (sensitive account change -> 'other')
+ */
+export function classifyConfirmationType(
+  typeNum: number,
+  headline: string
+): ConfirmationItem['type'] {
+  if (typeNum === 2) return 'trade';
+  if (typeNum === 3 || typeNum === 12) return 'market';
+  if (typeNum === 5 || typeNum === 6 || typeNum === 9) return 'other';
+
+  const lower = headline.toLowerCase();
+  if (lower.includes('sign in') || lower.includes('login')) return 'login';
+  if (lower.includes('market') || lower.includes('sell') || lower.includes('list')) return 'market';
+  if (lower.includes('trade')) return 'trade';
+  return 'other';
+}
+
 export interface SteamTimeResponse {
   serverTime: number;
   offsetSeconds: number;
@@ -318,14 +345,7 @@ export class SteamClient {
     return confList.map((item: any) => {
       const typeNum = Number(item.type);
       const headline = String(item.headline || item.type_name || 'Trade Confirmation');
-      let type: 'trade' | 'login' | 'market' | 'other' = 'trade';
-
-      const lower = headline.toLowerCase();
-      if (lower.includes('sign in') || lower.includes('login') || typeNum === 3) {
-        type = 'login';
-      } else if (lower.includes('market') || lower.includes('sell') || lower.includes('list')) {
-        type = 'market';
-      }
+      const type = classifyConfirmationType(typeNum, headline);
 
       let summary = '';
       if (Array.isArray(item.summary)) {
