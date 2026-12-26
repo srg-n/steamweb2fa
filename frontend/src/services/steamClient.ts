@@ -543,6 +543,84 @@ export class SteamClient {
   }
 
   /**
+   * Respond to multiple Trade/Market confirmations for one account in a single
+   * HTTP request via Steam's native `POST /mobileconf/multiajaxop` endpoint.
+   *
+   * Returns `true` when Steam accepts the entire batch. Callers should fall
+   * back to per-item `respondToLegacyConfirmation` if `false` is returned
+   * (e.g. one stale/cancelled confirmation inside the chunk).
+   */
+  async respondToLegacyConfirmationsBatch(
+    account: StoredAccount,
+    items: Array<{ id: string; nonce: string }>,
+    accept: boolean,
+    settings: AppSettings
+  ): Promise<boolean> {
+    if (items.length === 0) return true;
+    if (items.length === 1) {
+      return this.respondToLegacyConfirmation(account, items[0].id, items[0].nonce, accept, settings);
+    }
+
+    const steamid = account.steamid || '0';
+    const tag = accept ? 'allow' : 'cancel';
+    const time = Math.floor(Date.now() / 1000) + settings.timeOffsetSec;
+    const deviceId = getDeviceId(steamid);
+    const key = generateConfirmationKey(account.identitySecret, tag, time);
+
+    const body = new URLSearchParams();
+    body.append('op', tag);
+    body.append('p', deviceId);
+    body.append('a', steamid);
+    body.append('k', key);
+    body.append('t', String(time));
+    body.append('m', 'react');
+    body.append('tag', tag);
+    for (const item of items) {
+      body.append('cid[]', item.id);
+      body.append('ck[]', item.nonce);
+    }
+
+    const targetUrl = 'https://steamcommunity.com/mobileconf/multiajaxop';
+    const url = applyCorsProxy(targetUrl, settings.corsProxyUrl);
+
+    const isFile = typeof window !== 'undefined' && window.location.protocol === 'file:';
+    const fetchHeaders: Record<string, string> = {
+      Accept: 'application/json, text/plain, */*',
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': 'okhttp/4.9.2'
+    };
+    if (account.session?.steamLoginSecure) {
+      const cleanLogin = formatSteamLoginCookie(account.session.steamLoginSecure, account.steamid);
+      const cleanSessionId = (account.session?.sessionid || '').replace(/^sessionid=\s*/i, '').trim() || '0123456789abcdef01234567';
+      fetchHeaders['X-Steam-Cookie'] = `steamLoginSecure=${cleanLogin}; sessionid=${cleanSessionId}`;
+    }
+    if (settings.corsProxySecret?.trim()) {
+      fetchHeaders['X-Proxy-Secret'] = settings.corsProxySecret.trim();
+    }
+
+    const fetchOptions: RequestInit = {
+      method: 'POST',
+      headers: fetchHeaders,
+      body: body.toString()
+    };
+    if (!isFile && !settings.corsProxyUrl) {
+      fetchOptions.credentials = 'include';
+    }
+
+    const response = await fetchWithRateLimit(url, fetchOptions);
+
+    if (!response.ok) {
+      if (response.status === 429) {
+        throw new Error(`RATE_LIMITED: ${i18n.t('session.rateLimitedOp')}`);
+      }
+      throw new Error(i18n.t('session.respondHttpFail', { status: response.status }));
+    }
+
+    const data = await response.json();
+    return Boolean(data.success);
+  }
+
+  /**
    * Respond to AuthSession Login prompt with HMAC-SHA256 signature directly to api.steampowered.com.
    */
   async respondToAuthSession(

@@ -24,6 +24,8 @@ import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
 import { useDialogs } from '../components/ui/ConfirmDialog';
 
+const BATCH_CHUNK_SIZE = 20;
+
 export function ConfirmationsPage() {
   const { t } = useTranslation();
   const { confirm } = useDialogs();
@@ -183,19 +185,79 @@ export function ConfirmationsPage() {
     abortBatchRef.current = false;
     setMessage(null);
     let successCount = 0;
+    let processedCount = 0;
     const total = targets.length;
     setBatchProgress({ current: 0, total, percent: 0, successCount: 0 });
 
     try {
-      for (let i = 0; i < total; i++) {
+      // Group legacy trade/market confirmations by account and chunk them for
+      // Steam's native `multiajaxop` endpoint (up to 20 items per HTTP request).
+      const legacyByAccount = new Map<string, ConfirmationItem[]>();
+      const authItems: ConfirmationItem[] = [];
+      for (const item of targets) {
+        if (item.id.startsWith('auth:')) {
+          authItems.push(item);
+        } else {
+          const list = legacyByAccount.get(item.accountId);
+          if (list) list.push(item);
+          else legacyByAccount.set(item.accountId, [item]);
+        }
+      }
+
+      const chunks: Array<{ accountId: string; items: ConfirmationItem[] }> = [];
+      for (const [accountId, items] of legacyByAccount.entries()) {
+        for (let i = 0; i < items.length; i += BATCH_CHUNK_SIZE) {
+          chunks.push({ accountId, items: items.slice(i, i + BATCH_CHUNK_SIZE) });
+        }
+      }
+
+      let hitRateLimit = false;
+      for (let c = 0; c < chunks.length; c++) {
         if (abortBatchRef.current) break;
-        const item = targets[i];
+        const { accountId, items } = chunks[c];
+        const { succeededIds, rateLimited } = await steamApi.respondBatch(
+          accountId,
+          items.map((it) => ({ id: it.id, nonce: it.nonce })),
+          accept,
+          () => abortBatchRef.current
+        );
+
+        if (succeededIds.length > 0) {
+          const succeededSet = new Set(succeededIds);
+          successCount += succeededIds.length;
+          setConfirmations((prev) => prev.filter((item) => !succeededSet.has(item.id)));
+        }
+
+        processedCount += items.length;
+        setBatchProgress({
+          current: processedCount,
+          total,
+          percent: Math.round((processedCount / total) * 100),
+          successCount
+        });
+
+        if (rateLimited && succeededIds.length === 0) {
+          hitRateLimit = true;
+          setIsRateLimited(true);
+          setRateLimitTimer(45);
+          break;
+        }
+
+        // Short pause only between multi-item chunks
+        if (c < chunks.length - 1 && !abortBatchRef.current) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+
+      // AuthSession login items (only possible on manual batch) still use individual calls.
+      for (let i = 0; i < authItems.length; i++) {
+        if (abortBatchRef.current || hitRateLimit) break;
+        const item = authItems[i];
         let ok = false;
         try {
           ok = await steamApi.respond(item.accountId, item.id, item.nonce, accept);
         } catch (err: any) {
           if (err?.message?.includes('RATE_LIMITED') || err?.message?.includes('429')) {
-            // Pause batch for 3.5 seconds and retry once
             await new Promise((r) => setTimeout(r, 3500));
             try {
               ok = await steamApi.respond(item.accountId, item.id, item.nonce, accept);
@@ -210,22 +272,23 @@ export function ConfirmationsPage() {
           setConfirmations((prev) => prev.filter((c) => c.id !== item.id));
         }
 
-        const current = i + 1;
+        processedCount++;
         setBatchProgress({
-          current,
+          current: processedCount,
           total,
-          percent: Math.round((current / total) * 100),
+          percent: Math.round((processedCount / total) * 100),
           successCount
         });
 
-        // Polite 500ms rate-limit delay between Steam confirmation requests
-        if (i < total - 1 && !abortBatchRef.current) {
-          await new Promise((r) => setTimeout(r, 500));
+        if (i < authItems.length - 1 && !abortBatchRef.current) {
+          await new Promise((r) => setTimeout(r, 150));
         }
       }
 
       setBatchProgress(null);
-      await fetchConfirmations();
+      if (!isAuto || successCount < total || abortBatchRef.current) {
+        await fetchConfirmations();
+      }
       const action = accept ? t('confirmations.accepted') : t('confirmations.rejected');
       setMessage({
         text: t('confirmations.batchComplete', { count: successCount, total, action }),
@@ -241,6 +304,20 @@ export function ConfirmationsPage() {
     () => confirmations.filter((c) => (c.type === 'trade' || c.type === 'market') && !c.id.startsWith('auth:')).length,
     [confirmations]
   );
+
+  const handleToggleAutoConfirm = () => {
+    const next = !autoConfirmEnabled;
+    setAutoConfirmEnabled(next);
+    if (next) {
+      const fastInterval = selectedAccountId === 'all' && accounts.length > 2 ? 10 : 5;
+      if (autoRefreshSec === 0 || autoRefreshSec > 10) {
+        setAutoRefreshSec(fastInterval);
+      }
+      if (!loading && !batchBusy && !isRateLimited && autoConfirmableCount === 0) {
+        void fetchConfirmations();
+      }
+    }
+  };
 
   // Auto-confirm effect.
   // handleBatch is intentionally omitted: it is recreated on every render, so
@@ -334,6 +411,8 @@ export function ConfirmationsPage() {
             title={t('confirmations.autoRefreshTitle')}
           >
             <option value={0}>{t('confirmations.autoOff')}</option>
+            <option value={5}>{t('confirmations.autoSeconds', { seconds: 5 })}</option>
+            <option value={10}>{t('confirmations.autoSeconds', { seconds: 10 })}</option>
             <option value={15}>{t('confirmations.autoSeconds', { seconds: 15 })}</option>
             <option value={30}>{t('confirmations.autoSeconds', { seconds: 30 })}</option>
             <option value={60}>{t('confirmations.autoSeconds', { seconds: 60 })}</option>
@@ -370,7 +449,7 @@ export function ConfirmationsPage() {
                 ? 'bg-amber-500/20 text-amber-400 border-amber-500/40 shadow-glow'
                 : 'text-base-400'
             }`}
-            onClick={() => setAutoConfirmEnabled(!autoConfirmEnabled)}
+            onClick={handleToggleAutoConfirm}
             title={t('confirmations.autoTitle')}
           >
             <Zap size={13} className={autoConfirmEnabled ? 'text-amber-400 fill-amber-400' : ''} />

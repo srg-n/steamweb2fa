@@ -250,20 +250,28 @@ export const steamApi = {
     let corsBlockedCount = 0;
     const errors: string[] = [];
 
-    for (const summary of summaries) {
-      const acc = await db.getAccountWithSecrets(summary.id);
-      if (!acc) continue;
-      try {
-        const items = await steamClient.getAllConfirmations(acc, settings);
-        results.push(...items);
-      } catch (err: any) {
-        if (err?.message === 'CORS_BLOCKED') {
-          corsBlockedCount++;
-        } else if (isSessionError(err)) {
-          sessionExpiredAccountIds.push(acc.id);
-        } else {
-          errors.push(err?.message || 'Bilinmeyen hata');
+    const fetched = await Promise.all(
+      summaries.map(async (summary) => {
+        const acc = await db.getAccountWithSecrets(summary.id);
+        if (!acc) return { ok: true as const, items: [] as ConfirmationItem[] };
+        try {
+          const items = await steamClient.getAllConfirmations(acc, settings);
+          return { ok: true as const, items };
+        } catch (err: any) {
+          return { ok: false as const, accountId: acc.id, err };
         }
+      })
+    );
+
+    for (const entry of fetched) {
+      if (entry.ok) {
+        results.push(...entry.items);
+      } else if (entry.err?.message === 'CORS_BLOCKED') {
+        corsBlockedCount++;
+      } else if (isSessionError(entry.err)) {
+        sessionExpiredAccountIds.push(entry.accountId);
+      } else {
+        errors.push(entry.err?.message || 'Bilinmeyen hata');
       }
     }
 
@@ -323,6 +331,87 @@ export const steamApi = {
     });
 
     return success;
+  },
+
+  /**
+   * Accepts or declines a batch of legacy (trade/market) confirmations for a
+   * single account in one `multiajaxop` request, decrypting the account and
+   * settings only once. If Steam rejects the multi-item call (e.g. one stale
+   * item in the chunk), falls back to per-item `ajaxop` so valid items still
+   * complete.
+   */
+  respondBatch: async (
+    accountId: string,
+    items: Array<{ id: string; nonce: string }>,
+    accept: boolean,
+    isAborted?: () => boolean
+  ): Promise<{ succeededIds: string[]; rateLimited: boolean }> => {
+    if (items.length === 0) return { succeededIds: [], rateLimited: false };
+    const account = await db.getAccountWithSecrets(accountId);
+    if (!account) throw new Error('Account not found');
+    const settings = await db.getSettings();
+
+    const succeededIds: string[] = [];
+    let rateLimited = false;
+
+    let batchOk = false;
+    try {
+      batchOk = await steamClient.respondToLegacyConfirmationsBatch(account, items, accept, settings);
+    } catch (err: any) {
+      if (err?.message?.includes('RATE_LIMITED') || err?.message?.includes('429')) {
+        rateLimited = true;
+        await new Promise((r) => setTimeout(r, 3500));
+        if (!isAborted?.()) {
+          try {
+            batchOk = await steamClient.respondToLegacyConfirmationsBatch(account, items, accept, settings);
+            if (batchOk) rateLimited = false;
+          } catch {
+            // fall through to per-item fallback if > 1 item
+          }
+        }
+      }
+    }
+
+    if (batchOk) {
+      for (const item of items) succeededIds.push(item.id);
+    } else if (items.length > 1 && !isAborted?.()) {
+      // One stale/expired confirmation causes multiajaxop to fail the whole
+      // chunk; retry individually with a short 150ms delay.
+      for (let i = 0; i < items.length; i++) {
+        if (isAborted?.()) break;
+        const item = items[i];
+        let ok = false;
+        try {
+          ok = await steamClient.respondToLegacyConfirmation(account, item.id, item.nonce, accept, settings);
+        } catch (err: any) {
+          if (err?.message?.includes('RATE_LIMITED') || err?.message?.includes('429')) {
+            rateLimited = true;
+            await new Promise((r) => setTimeout(r, 3500));
+            if (!isAborted?.()) {
+              try {
+                ok = await steamClient.respondToLegacyConfirmation(account, item.id, item.nonce, accept, settings);
+              } catch {
+                // continue
+              }
+            }
+          }
+        }
+        if (ok) succeededIds.push(item.id);
+        if (i < items.length - 1 && !isAborted?.()) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+    }
+
+    await db.addLog({
+      category: 'trade',
+      headline: `${accept ? 'Accepted' : 'Declined'} ${succeededIds.length}/${items.length} confirmations for "${account.alias}"`,
+      details: succeededIds.length === items.length ? 'Batch Success' : 'Partial Success',
+      accountId: account.id,
+      accountAlias: account.alias
+    });
+
+    return { succeededIds, rateLimited };
   }
 };
 
